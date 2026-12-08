@@ -190,6 +190,18 @@ later servers reuse them from the compile cache (keep `NKI_ENABLE_TRACE_CACHE` a
 30-question request near 200 ms; 16 x 4 serves the most requests per instance, at about 320 ms.
 `STRANDS_NEURON_BUCKETS=fine` adds about 11 compiled graphs for this traffic.
 
+The 12B and the 31B serve more requests per instance as smaller copies than
+their checked layout. Measured on a `trn2.48xlarge` with the 231 JevBench
+requests, one in flight per copy, with Neuron SDK 2.34.0:
+
+| Checkpoint | Copies x NeuronCores | Options | One question: requests per second, p50 / p95 | 30 questions about one state: requests per second, p50 / p95 |
+| --- | --- | --- | --- | --- |
+| 12B | 32 x 2 | `STRANDS_NEURON_BUCKETS=fine`, `STRANDS_NEURON_MLP_KERNEL=1` | 248, 58 / 443 ms | 37, 634 / 2097 ms |
+| 31B | 16 x 4 | `STRANDS_NEURON_MLP_KERNEL=1` | 89, 100 / 584 ms | 13, 846 / 2731 ms |
+
+The 31B runs out of device memory at 4 NeuronCores per copy with
+`STRANDS_NEURON_BUCKETS=fine`, so it keeps the default buckets.
+
 With the routed-experts kernel's static first chunk, three layers per graph,
 the host BLAS cap and LNC=1, on Neuron SDK 2.34.0 (DLAMI torch-neuronx venv,
 Python 3.12), one closed-loop client per copy. Each row names the change in this
