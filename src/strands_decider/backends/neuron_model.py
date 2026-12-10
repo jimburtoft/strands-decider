@@ -794,7 +794,11 @@ class Rank:
         self.ple_dim = int(getattr(text, "hidden_size_per_layer_input", 0) or 0)
         # Layers per compiled graph in the joint buckets: the 31B's 5 sliding + 1 full, or with
         # KV-shared layers all the non-shared ones; the shared layers, on the rows, in their own.
-        default = self.first_shared if self.first_shared < n_layers else 6
+        # A mixture of experts takes 3: two graphs (sliding x 3; sliding x 2 + full) reused 5
+        # times each. On the 26B-A4B 6 is 7 % slower on 30-question requests (one trn2 device at
+        # LNC=2, 5 % at LNC=1) and 1 is 5 % slower on one-question ones.
+        moe = bool(getattr(text, "enable_moe_block", False))
+        default = self.first_shared if self.first_shared < n_layers else (3 if moe else 6)
         self.per_graph = int(opts.get("layers_per_graph", default))
         self.shared_per_graph = int(opts.get("shared_per_graph", n_layers - self.first_shared))
         if self.first_shared < n_layers and self.first_shared % self.per_graph:
