@@ -4,7 +4,8 @@ token, a partial last chunk, every token on one expert, and random top-k routing
 
 Needs only the `nki` package (no torch, no NeuronCore):
 
-  NEURON_LOGICAL_NC_CONFIG=2 python tools/neuron/sim_routed.py [case ...]   (or =1: the LNC=1 kernel)
+  NEURON_LOGICAL_NC_CONFIG=2 python tools/neuron/sim_routed.py [case ...]   (or =1: the LNC=1 kernel;
+  SIM_STATIC_CHUNKS=0: every chunk in the dynamic loop)
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ def load_kernel():
     spec = importlib.util.spec_from_file_location("neuron_moe_nki_sim", SRC)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    return mod, mod._build_kernel(mod.lnc())  # noqa: SLF001
+    return mod, mod._build_kernel(mod.lnc(), int(os.environ.get("SIM_STATIC_CHUNKS", "1")))  # noqa: SLF001
 
 
 def gelu_tanh(x: np.ndarray) -> np.ndarray:
