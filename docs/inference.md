@@ -63,8 +63,11 @@ picked automatically.
 ### AWS Trainium2 (`--device neuron`)
 
 The Neuron backend splits a v2 model checkpoint's text decoder over several
-NeuronCores by tensor parallelism, one worker process per core. It is text
-only (a request with images gets 422), runs bfloat16, always encodes the state
+NeuronCores by tensor parallelism, one worker process per core. A checkpoint
+with a vision tower (the 26B-A4B) also takes images: the tower's encoder layers
+split over the same cores, its soft tokens replace the state's image
+placeholders (`STRANDS_NEURON_VISION=0` turns it off; images then get 422). It
+runs bfloat16, always encodes the state
 once per pass, and serves prompts up to the checkpoint's validated length
 (32,768 tokens for the v2 models). A mixture-of-experts checkpoint (26B-A4B)
 also splits its experts over the cores, and uses all 64 NeuronCores of a
@@ -232,6 +235,7 @@ CKPT=StrandsAgents/strands-decider-26B-A4B-gemma4-v2-2611 CORES=8 COPIES=16 OUT=
 | `STRANDS_NEURON_PACK_MAX_TOKENS` | `4096`; the 31B `2048` | Most tokens of one packed pass, at most the largest joint bucket (16,384; with packing on the backend refuses a larger value at start-up). Requests longer than this (or past `STRANDS_NEURON_JOINT_MAX`, or with images) run alone. |
 | `STRANDS_NEURON_PACK_WAIT_MS` | `0` | How long the first queued request waits for others to join its pass. `0` takes what is already queued. |
 | `STRANDS_NEURON_PACK_WARM` | `1` unless `STRANDS_NEURON_WARM=none` | With packing on, compile (or load) every joint bucket up to `STRANDS_NEURON_PACK_MAX_TOKENS` at load: a packed pass lands in buckets its requests alone don't reach. 26B-A4B, 4 cores, fine buckets: it adds about 90 s to a start from a warm compile cache (120 -> 211 s) and about 20 minutes to a cold one (656 -> 1,908 s); without it, the first 224 requests at 8 clients took 76 s instead of 12 s from a warm cache (p95 13 s) and 47 minutes from a cold one, compiling or loading those buckets mid-request. `0` skips it. The 31B at 16 cores (LNC=2, default buckets), from a warm compile cache: about 110 s more per start (324 s against 214 s to `/health` with packing off, measured with other jobs on the node, so both are upper bounds). |
+| `STRANDS_NEURON_VISION` | `1` | `0` leaves out the vision tower: image requests get 422 (NO_VISION). With it, each image is padded to 2,520 patches (280 soft tokens) and encoded before the pass: about 60-80 ms per image on 8 NeuronCores (26B-A4B). |
 
 ## Flags worth knowing
 
