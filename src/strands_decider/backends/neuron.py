@@ -225,6 +225,17 @@ def _limit_host_blas(n: int) -> None:
     threadpool_limits(limits=n, user_api="blas")
 
 
+class _Placed:
+    """An image's placeholders in the state, for forward_patches: start and soft-token count."""
+
+    def __init__(self, start: int, tokens: int):
+        self.start, self.tokens = start, tokens
+
+    @property
+    def end(self) -> int:
+        return self.start + self.tokens
+
+
 class NeuronBackend:
     """A `strands_decider.decision.DecisionBackend` on Trainium2: Gemma 4's text decoder split
     over `tp` NeuronCores. `forward` may be called from several threads; calls take turns."""
@@ -277,6 +288,18 @@ class NeuronBackend:
         self._w64 = round_to_bf16(load_readout(path)).astype(np.float64).T.copy()
         _limit_host_blas(int((opts or {}).get("host_blas_threads", 1)))
         self.applies_readout = bool((opts or {}).get("applies_readout", True))
+        # Images (STRANDS_NEURON_VISION, on by default): Gemma 4's image processor on the host,
+        # the vision tower on every rank.
+        self.image_processor: Any = None
+        if (opts or {}).get("vision", True) and getattr(
+            transformers.AutoConfig.from_pretrained(path), "vision_config", None
+        ):
+            from .images import load_image_processor
+
+            self.image_processor = load_image_processor(
+                path, lambda: transformers.Gemma4ImageProcessorPil.from_pretrained(path)
+            )
+        self.opts["vision"] = self.image_processor is not None
         ctx = mp.get_context("spawn")
         # One pipe per rank: a message is pickled once and written to every rank's pipe.
         ends = [ctx.Pipe(duplex=True) for _ in range(tp)]
@@ -332,11 +355,11 @@ class NeuronBackend:
 
     @property
     def takes_images(self) -> bool:
-        return False
+        return self.image_processor is not None
 
     @property
-    def image_problem(self) -> str:
-        return NO_VISION
+    def image_problem(self) -> str | None:
+        return None if self.takes_images else NO_VISION
 
     def describe(self) -> dict[str, Any]:
         return {
@@ -350,12 +373,20 @@ class NeuronBackend:
         }
 
     def forward(
-        self, state: list[int], questions: list[list[int]], images: Sequence[RenderedImage] = ()
+        self,
+        state: list[int],
+        questions: list[list[int]],
+        images: Sequence[RenderedImage | _Placed] = (),
+        pixels: dict[str, Any] | None = None,
     ) -> np.ndarray:
         """Each question after the shared state under prefix_bidir, seeing no other question:
         the final-norm hidden state at each question's last token, float32, [questions, hidden]."""
-        if images:
+        if images and not self.takes_images:
             raise ValueError(NO_VISION)
+        t_img = time.time()
+        if images and pixels is None:
+            pixels = self._image_inputs([im for im in images if isinstance(im, RenderedImage)])
+        t_img = time.time() - t_img
         rows: list[np.ndarray] = []
         timings: dict[str, float] = {}
         with self._lock:
@@ -364,13 +395,81 @@ class NeuronBackend:
                 room = min(room, self.token_buckets[-1] - len(state))
             for run in passes(questions, room, self.row_buckets[-1]):
                 batch = self._pack(state, [questions[i] for i in run])
+                if pixels is not None:
+                    batch["images"] = self._image_batch(pixels, images, len(batch["ids"]))
                 out, t = self._run(batch)
                 rows.extend(out[: len(run)])
                 for k, v in t.items():
                     timings[k] = timings.get(k, 0.0) + v
+        if images:
+            timings["image_inputs_s"] = t_img
         self.last_timings = timings
         hidden = np.stack(rows).astype(np.float32)
         return self.readout(hidden) if self.applies_readout else hidden
+
+    def _image_inputs(self, images: Sequence[RenderedImage]) -> dict[str, Any]:
+        """The vision tower's inputs: each image's pixels (`image_pixels`) through Gemma 4's image
+        processor with its own resize off, as the transformers backend gives them. Each image is
+        patchified and padded to the processor's fixed patch count on its own."""
+        from .images import image_pixels
+
+        px, pos = [], []
+        for im in images:
+            out = self.image_processor(
+                images=[image_pixels(im)], do_resize=False, return_tensors="np"
+            )
+            px.append(np.ascontiguousarray(out["pixel_values"][0], dtype=np.float32))
+            pos.append(np.ascontiguousarray(out["image_position_ids"][0], dtype=np.int64))
+        return {"pixels": px, "positions": pos}
+
+    def forward_patches(
+        self,
+        state: list[int],
+        questions: list[list[int]],
+        images: Sequence[tuple[int, int, int, np.ndarray]],
+    ) -> np.ndarray:
+        """`forward` for a caller that has already decoded, resized and patchified its images (as
+        Infinity's Gemma 4 processor does): each image as (start, patch rows, patch columns,
+        patches [rows * cols, 16 * 16 * 3] float32 in [0, 1], HWC per patch, row-major), its
+        placeholders at state[start : start + rows * cols / 9]."""
+        if not self.takes_images:
+            raise ValueError(NO_VISION)
+        k = 3  # Gemma 4's pooling kernel
+        max_patches = 280 * k * k
+        px, pos, rendered = [], [], []
+        for start, rows, cols, patches in images:
+            n = rows * cols
+            if patches.shape[0] != n or n > max_patches or rows % k or cols % k:
+                raise ValueError(f"an image of {rows} x {cols} patches doesn't fit the tower")
+            # The processor's convert_image_to_patches lays each patch out (p, p, C): HWC.
+            gx, gy = np.meshgrid(np.arange(cols), np.arange(rows), indexing="xy")
+            p_ = np.full((max_patches, 2), -1, dtype=np.int64)
+            p_[:n] = np.stack([gx, gy], axis=-1).reshape(n, 2)
+            x = np.zeros((max_patches, patches.shape[1]), dtype=np.float32)
+            x[:n] = patches
+            px.append(x)
+            pos.append(p_)
+            rendered.append(_Placed(start, n // (k * k)))
+        return self.forward(state, questions, rendered, pixels={"pixels": px, "positions": pos})
+
+    @staticmethod
+    def _image_batch(
+        pixels: dict[str, Any], images: Sequence[RenderedImage | _Placed], tokens: int
+    ) -> dict[str, Any]:
+        """A pass's image fields: the pixels and positions, each image's soft-token count, and
+        `where` [tokens] int32, each packed token's soft-token row (-1: text). The state comes
+        first in both packings, so an image's placeholders are packed tokens start..end."""
+        where = np.full(tokens, -1, dtype=np.int32)
+        row = 0
+        for im in images:
+            where[im.start : im.end] = np.arange(row, row + im.tokens, dtype=np.int32)
+            row += im.tokens
+        return {
+            **pixels,
+            "soft": [im.tokens for im in images],
+            "where": where,
+            "where_n": row,
+        }
 
     def readout(self, hidden: np.ndarray) -> np.ndarray:
         """Each row's probabilities over all 255 codes: the core's readout_logits arithmetic
@@ -524,6 +623,8 @@ def load_backend(
         opts["moe_routed_min"] = int(v)
     if v := os.environ.get("STRANDS_NEURON_PORT"):
         opts["port"] = int(v)
+    if v := os.environ.get("STRANDS_NEURON_VISION"):
+        opts["vision"] = v == "1"
     if os.environ.get("STRANDS_NEURON_BUCKETS", "default") == "fine":
         opts["fine_buckets"] = True
     env: dict[str, str] = {}
