@@ -63,8 +63,11 @@ picked automatically.
 ### AWS Trainium2 (`--device neuron`)
 
 The Neuron backend splits a v2 model checkpoint's text decoder over several
-NeuronCores by tensor parallelism, one worker process per core. It is text
-only (a request with images gets 422), runs bfloat16, always encodes the state
+NeuronCores by tensor parallelism, one worker process per core. A checkpoint
+with a vision tower (the 26B-A4B) also takes images: the tower's encoder layers
+split over the same cores, its soft tokens replace the state's image
+placeholders (`STRANDS_NEURON_VISION=0` turns it off; images then get 422). It
+runs bfloat16, always encodes the state
 once per pass, and serves prompts up to the checkpoint's validated length
 (32,768 tokens for the v2 models). A mixture-of-experts checkpoint (26B-A4B)
 also splits its experts over the cores, and uses all 64 NeuronCores of a
@@ -184,6 +187,8 @@ later servers reuse them from the compile cache (keep `NKI_ENABLE_TRACE_CACHE` a
 | `STRANDS_NEURON_BUCKETS` | `default` | `fine`: joint-packing buckets in 256-token steps from 2,048 to 8,192 tokens and 1,024-token steps up to 16,384 (default: 256-token steps from 2,048 to 4,096, then coarser; both 128-token steps below 2,048), for less padding on many-question prompts at the cost of more compiled graphs. |
 | `STRANDS_NEURON_MLP_KERNEL` | `0` | `1` runs each layer's MLP in the NKI Library's `mlp` kernel on buckets of at least `STRANDS_NEURON_MLP_KERNEL_MIN` tokens. It is faster on long prompts and slower on short ones. A mixture of experts ignores it. |
 | `STRANDS_NEURON_MLP_KERNEL_MIN` | `2048` | Smallest bucket, in tokens, that uses the MLP kernel when it is on. Shorter buckets keep the PyTorch MLP. |
+| `STRANDS_NEURON_VISION` | `1` | `0` leaves out the vision tower: image requests get 422 (NO_VISION). With it, each image is padded to 2,520 patches (280 soft tokens) and encoded before the pass: about 60-80 ms per image on 8 NeuronCores (26B-A4B). |
+| `STRANDS_NEURON_HOST_BLAS_THREADS` | `1` | BLAS threads of the server process (the readout on the host). `0` leaves numpy's default (one per vCPU), which slows several copies on one instance. |
 | `STRANDS_NEURON_MOE_ROUTED` | `0` (off) | For a mixture of experts: packed prompts of at least this many tokens run each local expert on its routed tokens only, with an NKI kernel, instead of every expert on every token. With the routed kernel's static first chunk, `768` (LNC=2) or `512` (LNC=1) is fastest on one trn2 device: the dense path wins only on shorter prompts. |
 
 ## Flags worth knowing

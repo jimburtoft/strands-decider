@@ -11,6 +11,7 @@ typed:  the Typed Decisions test split, one request per case through the decisio
         and 10-bin ECE).
 
 python tools/parity.py golden --device neuron --max-prompt 8192 --out results/golden.json
+python tools/parity.py golden --device neuron --images only --out results/golden_images.json
 python tools/parity.py typed --device neuron --out results/typed.json
 python tools/parity.py typed --device cpu --shard 0/4 --out results/cpu0.json --dump results/cpu0.jsonl
 python tools/parity.py typed --device neuron --reference results/cpu.jsonl --out results/typed.json
@@ -95,7 +96,8 @@ def golden(args: argparse.Namespace) -> dict:
         for number, raw in enumerate(f):
             if raw.strip():
                 line = json.loads(raw)
-                if line["images"]:
+                has = bool(line["images"])
+                if (args.images == "skip" and has) or (args.images == "only" and not has):
                     continue
                 n = len(line["state_ids"]) + max(
                     len(q["question_ids"]) for q in line["questions"].values()
@@ -129,7 +131,9 @@ def golden(args: argparse.Namespace) -> dict:
             )
         t = time.perf_counter()
         rows = backend.forward(
-            line["state_ids"], [line["questions"][q]["question_ids"] for q in names]
+            line["state_ids"],
+            [line["questions"][q]["question_ids"] for q in names],
+            rendered.images,
         )
         times.append(time.perf_counter() - t)
         probs = question_probabilities(
@@ -352,6 +356,12 @@ def main() -> None:
         help="golden line numbers only, such as 12,40",
     )
     ap.add_argument("--shortest", action="store_true", help="the shortest prompts first")
+    ap.add_argument(
+        "--images",
+        choices=("skip", "only", "also"),
+        default="skip",
+        help="golden: lines with images skipped (default), only those, or both",
+    )
     ap.add_argument(
         "--render-sample", type=int, default=-1, help="lines whose render is checked (-1: all)"
     )
