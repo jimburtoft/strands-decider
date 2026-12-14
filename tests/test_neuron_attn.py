@@ -1,0 +1,129 @@
+"""prefix_bidir attention in one NKI pass (backends/neuron_attn_nki): the mask tables built from a
+packing (batch_tables) are exactly the joint and split passes' masks, and the reference the kernel
+is checked against equals neuron_model._attend under those masks. On a NeuronCore, the kernel
+(attention_cte over the state's keys, then the merge kernel over each question's) matches the
+reference, joint and split. The kernel on the NKI simulator: tools/neuron/sim_attn.py."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from strands_decider.backends.neuron import pack, pack_joint
+
+torch = pytest.importorskip("torch")
+
+
+def _allowed(rows: np.ndarray, n_keys: int) -> np.ndarray:
+    key = np.arange(n_keys)[None, :]
+    return ((key >= rows[:, 0:1]) & (key < rows[:, 1:2])) | (
+        (key >= rows[:, 2:3]) & (key < rows[:, 3:4])
+    )
+
+
+def _layouts():
+    rng = np.random.default_rng(0)
+    state = list(rng.integers(10, 1000, 700))
+    qs = [list(rng.integers(10, 1000, n)) for n in (5, 1, 140, 30, 600, 12)]
+    return state, qs
+
+
+@pytest.mark.parametrize("joint", [True, False])
+def test_tables_are_the_packed_masks(joint: bool) -> None:
+    from strands_decider.backends.neuron_attn_nki import KT, P, batch_tables
+    from strands_decider.backends.neuron_model import STATE
+
+    state, qs = _layouts()
+    b = pack_joint(state, qs, pad_id=0) if joint else pack(state, qs, pad_id=0)
+    sb = int(b["state_bucket"])
+    qid = b["qid"]
+    rows, tiles, s = batch_tables(qid, sb, b["state_valid"])
+    n = len(qid)
+    t = sb + n
+    assert float(s[0]) == len(state) and rows.shape == (-(-n // P) * P, 4)
+    # Rows of the pass (the joint pass: all of them; the split pass: its question bucket).
+    if joint:
+        want = (qid[None, :] == STATE) | ((qid[:, None] == qid[None, :]) & (qid[None, :] >= 0))
+    else:
+        want = np.zeros((n, t), dtype=bool)
+        want[:, :sb] = b["state_valid"][None, :]
+        want[:, sb:] = (qid[:, None] == qid[None, :]) & (qid[None, :] >= 0)
+    np.testing.assert_array_equal(_allowed(rows[:n], t), want)
+    # Each 128-row tile's question key tiles cover exactly its rows' question keys.
+    assert tiles[0, 0] == -(-len(state) // KT)
+    for i in range(rows.shape[0] // P):
+        lo, hi = tiles[0, 1 + 2 * i], tiles[0, 2 + 2 * i]
+        r = rows[i * P : (i + 1) * P]
+        q = r[r[:, 3] > r[:, 2]]
+        if not len(q):
+            assert lo == hi
+            continue
+        assert lo * KT <= q[:, 2].min() and q[:, 3].max() <= hi * KT
+        assert (lo + 1) * KT > q[:, 2].min() and (hi - 1) * KT < q[:, 3].max()
+
+
+def test_reference_is_attend_under_the_mask() -> None:
+    from strands_decider.backends.neuron_attn_nki import batch_tables, reference
+    from strands_decider.backends.neuron_model import NEG, _attend
+
+    state, qs = _layouts()
+    b = pack_joint(state, qs, pad_id=0)
+    rows, _, _ = batch_tables(b["qid"], 0, b["state_valid"])
+    t, ql, kvl, d = len(b["qid"]), 4, 2, 64
+    g = torch.Generator().manual_seed(1)
+    q = torch.randn(t, ql, d, generator=g).bfloat16().float()
+    k = (torch.randn(t, kvl, d, generator=g) * 0.25).bfloat16().float()
+    v = torch.randn(t, kvl, d, generator=g).bfloat16().float()
+    got = reference(q.numpy(), k.numpy(), v.numpy(), rows)
+    bias = torch.from_numpy(np.where(_allowed(rows[:t], t), 0.0, NEG).astype(np.float32))
+    gq = ql // kvl
+    qq = q.permute(1, 0, 2).reshape(kvl, gq * t, d)
+    want = _attend(qq, k.permute(1, 0, 2), v.permute(1, 0, 2), bias.repeat(gq, 1))
+    want = want.reshape(kvl, gq, t, d).reshape(ql, t, d).permute(1, 0, 2)
+    # _attend rounds the probabilities to v's dtype (float32 here); the reference to bf16.
+    assert np.abs(got - want.numpy()).max() < 2e-2
+
+
+@pytest.mark.neuron
+@pytest.mark.parametrize("joint", [True, False])
+@pytest.mark.parametrize(("d", "ql", "kvl"), [(256, 4, 2), (512, 2, 1)])
+def test_kernel_matches_reference_on_a_neuroncore(joint: bool, d: int, ql: int, kvl: int) -> None:
+    """The kernel under torch.compile on one NeuronCore, against the numpy reference, on a packing
+    with a 1-token and a 600-token question (a question across key tiles) and padding; joint, or
+    the split pass's question rows after a 1,024-token state bucket."""
+    from neuron_support import NEURON
+
+    if not NEURON:
+        pytest.skip("needs a Trainium instance (torch_neuronx and /dev/neuron*)")
+    from strands_decider.backends.neuron_attn_nki import (
+        _kernel,
+        batch_tables,
+        reference,
+        strands_attention,
+    )
+    from strands_decider.backends.neuron_moe_nki import lnc
+
+    if ql % lnc():
+        pytest.skip("the kernel splits the query heads over the logical core's physical cores")
+    _kernel()
+    state, qs = _layouts()
+    b = pack_joint(state, qs, pad_id=0) if joint else pack(state, qs, pad_id=0)
+    sb = int(b["state_bucket"])
+    rows, tiles, s = batch_tables(b["qid"], sb, b["state_valid"])
+    t = sb + len(b["qid"])
+    g = torch.Generator().manual_seed(2)
+    q = torch.randn(t, ql, d, generator=g).bfloat16()
+    k = (torch.randn(t, kvl, d, generator=g) * (2.0 / d**0.5)).bfloat16()
+    v = torch.randn(t, kvl, d, generator=g).bfloat16()
+    want = reference(q.float().numpy(), k.float().numpy(), v.float().numpy(), rows, row_lo=sb)
+
+    def f(q, k, v, rows, tiles, s):
+        return strands_attention(q, k, v, rows, tiles, s, row_lo=sb, state_keys=sb)
+
+    dev = torch.device("neuron", 0)
+    fc = torch.compile(f, backend="neuron", fullgraph=True, dynamic=False)
+    args = [q, k, v, *(torch.from_numpy(x) for x in (rows, tiles, s))]
+    with torch.no_grad():
+        got = fc(*(a.to(dev) for a in args)).cpu().float().reshape(t - sb, ql, d).numpy()
+    assert np.isfinite(got).all()
+    assert np.abs(got - want).max() < 3e-2

@@ -246,6 +246,8 @@ CKPT=StrandsAgents/strands-decider-26B-A4B-gemma4-v2-2611 CORES=8 COPIES=16 OUT=
 | `STRANDS_NEURON_MLP_KERNEL_MIN` | `2048` | Smallest bucket, in tokens, that uses the MLP kernel when it is on. Shorter buckets keep the PyTorch MLP. |
 | `STRANDS_NEURON_HOST_BLAS_THREADS` | `1` | BLAS threads of the server process (the readout runs on the host). `0` leaves numpy's default (one per vCPU), which slows several copies on one instance. Needs `threadpoolctl` (the `neuron` extra); without it the pool is left as is. |
 | `STRANDS_NEURON_MOE_ROUTED` | `0` (off) | For a mixture of experts: packed prompts of at least this many tokens run each local expert on its routed tokens only, with an NKI kernel, instead of every expert on every token. With the routed kernel's static first chunk, `768` is fastest on one trn2 device at LNC=2: the dense path wins only on shorter prompts. |
+| `STRANDS_NEURON_NKI_JOINT` | `1` | The questions' attention (all of a jointly packed pass's) in NKI: the NKI Library's `attention_cte` over the state's keys, then a kernel over each question's own keys, instead of a `[T, T]` score matrix with most of it masked. On one trn2 device (26B-A4B, JevBench 30 questions) about 7 % (LNC=1, 8 cores) to 10 % (LNC=2, 4 cores) more requests per second. Off when a copy's per-core query heads don't split over the logical core's physical cores. `0` uses PyTorch. |
+| `STRANDS_NEURON_NKI_JOINT_MIN` | `2048` at LNC=1, `3072` at LNC=2 | Smallest pass, in tokens, that uses that kernel. Shorter passes keep PyTorch's attention, which is faster there. |
 
 ## Flags worth knowing
 
