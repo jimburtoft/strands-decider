@@ -609,6 +609,10 @@ def load_backend(
         opts["joint_max"] = int(v)
     if v := os.environ.get("STRANDS_NEURON_NKI_STATE"):
         opts["nki_state"] = v == "1"
+    if v := os.environ.get("STRANDS_NEURON_NKI_JOINT"):
+        opts["nki_joint"] = v == "1"
+    if v := os.environ.get("STRANDS_NEURON_NKI_JOINT_MIN"):
+        opts["nki_joint_min"] = int(v)
     if v := os.environ.get("STRANDS_NEURON_LAYERS_PER_GRAPH"):
         opts["layers_per_graph"] = int(v)
     if os.environ.get("STRANDS_NEURON_MLP_KERNEL") == "1":
