@@ -130,6 +130,28 @@ def test_moe_routed_reaches_the_workers(monkeypatch, value, routed_min) -> None:
     assert backend.opts.get("moe_routed_min") == routed_min
 
 
+@pytest.mark.parametrize(
+    ("joint", "joint_min", "want"),
+    [
+        (None, None, {}),
+        ("0", None, {"nki_joint": False}),
+        ("1", "4096", {"nki_joint": True, "nki_joint_min": 4096}),
+    ],
+)
+def test_nki_joint_reaches_the_workers(monkeypatch, joint, joint_min, want) -> None:
+    monkeypatch.setattr(neuron, "NeuronBackend", _Stub)
+    monkeypatch.setenv("STRANDS_NEURON_TP", "2")
+    monkeypatch.setenv("STRANDS_NEURON_WARM", "none")
+    for k, v in (("STRANDS_NEURON_NKI_JOINT", joint), ("STRANDS_NEURON_NKI_JOINT_MIN", joint_min)):
+        if v is None:
+            monkeypatch.delenv(k, raising=False)
+        else:
+            monkeypatch.setenv(k, v)
+    backend = neuron.load_backend("unused", compile=False)
+    got = {k: backend.opts[k] for k in ("nki_joint", "nki_joint_min") if k in backend.opts}
+    assert got == want
+
+
 @pytest.mark.parametrize(("value", "want"), [(None, None), ("0", 0), ("4", 4)])
 def test_host_blas_threads_reach_the_backend(monkeypatch, value, want) -> None:
     monkeypatch.setattr(neuron, "NeuronBackend", _Stub)
