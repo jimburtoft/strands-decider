@@ -127,3 +127,50 @@ def test_kernel_matches_reference_on_a_neuroncore(joint: bool, d: int, ql: int, 
         got = fc(*(a.to(dev) for a in args)).cpu().float().reshape(t - sb, ql, d).numpy()
     assert np.isfinite(got).all()
     assert np.abs(got - want).max() < 3e-2
+
+
+@pytest.mark.neuron
+@pytest.mark.parametrize(("d", "ql", "kvl"), [(256, 4, 2), (512, 2, 1)])
+def test_kernel_matches_reference_on_packed_requests(d: int, ql: int, kvl: int) -> None:
+    """Three requests in one pass (neuron.pack_many): attention_cte bounded to each row's own
+    state, then the merge kernel, against the numpy reference on a NeuronCore."""
+    from neuron_support import NEURON
+
+    if not NEURON:
+        pytest.skip("needs a Trainium instance (torch_neuronx and /dev/neuron*)")
+    from strands_decider.backends.neuron import pack_many
+    from strands_decider.backends.neuron_attn_nki import (
+        _kernel,
+        batch_tables,
+        reference,
+        strands_attention,
+    )
+    from strands_decider.backends.neuron_moe_nki import lnc
+
+    if ql % lnc():
+        pytest.skip("the kernel splits the query heads over the logical core's physical cores")
+    _kernel()
+    rng = np.random.default_rng(4)
+    reqs = [
+        (list(rng.integers(10, 999, s)), [list(rng.integers(10, 999, n)) for n in qs])
+        for s, qs in ((700, (5, 140)), (20, (600,)), (900, (1, 1, 30)))
+    ]
+    b = pack_many(reqs, pad_id=0)
+    rows, tiles, s = batch_tables(b["qid"], 0, b["state_valid"])
+    t = len(b["qid"])
+    g = torch.Generator().manual_seed(2)
+    q = torch.randn(t, ql, d, generator=g).bfloat16()
+    k = (torch.randn(t, kvl, d, generator=g) * (2.0 / d**0.5)).bfloat16()
+    v = torch.randn(t, kvl, d, generator=g).bfloat16()
+    want = reference(q.float().numpy(), k.float().numpy(), v.float().numpy(), rows)
+
+    def f(q, k, v, rows, tiles, s):
+        return strands_attention(q, k, v, rows, tiles, s)
+
+    dev = torch.device("neuron", 0)
+    fc = torch.compile(f, backend="neuron", fullgraph=True, dynamic=False)
+    args = [q, k, v, *(torch.from_numpy(x) for x in (rows, tiles, s))]
+    with torch.no_grad():
+        got = fc(*(a.to(dev) for a in args)).cpu().float().reshape(t, ql, d).numpy()
+    assert np.isfinite(got).all()
+    assert np.abs(got - want).max() < 3e-2

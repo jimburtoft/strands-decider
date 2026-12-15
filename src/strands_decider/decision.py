@@ -158,7 +158,7 @@ def load_decision_engine(
     max_batch_tokens: int | None = None,
     max_length: int | None = None,
     model_name: str | None = None,
-    max_concurrency: int = 1,
+    max_concurrency: int | None = None,
     queue_timeout: float = 60.0,
     revision: str | None = None,
     device_map: str | dict[str, int | str] | None = None,
@@ -166,7 +166,9 @@ def load_decision_engine(
     """The model checkpoint `checkpoint`, a directory or a Hub repo, on `device`. Its interface
     files are read and checked before the backend loads the weights. `reuse_state=False` runs each
     question as one full prompt; on CUDA in bfloat16 that is the reference. `device_map` splits the
-    model across CUDA GPUs (`load_backend`)."""
+    model across CUDA GPUs (`load_backend`). `max_concurrency` None: the backend's
+    `default_concurrency` (the Neuron backend's, with cross-request packing on: enough requests
+    in flight to fill its passes), else 1."""
     if device.split(":", 1)[0] not in _DEVICES:
         raise ValueError(f"model checkpoints run on {', '.join(_DEVICES)}, not {device!r}")
     if dtype is not None and dtype not in _DTYPES:
@@ -211,7 +213,7 @@ def load_decision_engine(
         weight,
         model_name=model_name or os.path.basename(checkpoint.rstrip("/")) or checkpoint,
         max_length=max_length,
-        max_concurrency=max_concurrency,
+        max_concurrency=max_concurrency or int(getattr(backend, "default_concurrency", 1)),
         queue_timeout=queue_timeout,
     )
     d = backend.describe()

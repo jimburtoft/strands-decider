@@ -35,20 +35,28 @@ _CACHE: dict[Any, Any] = {}
 
 
 def attn_tables(
-    n_rows: int, state_len: int, spans: list[tuple[int, int, int]]
+    n_rows: int,
+    state_len: int,
+    spans: list[tuple[int, int, int]],
+    state_ranges: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """The kernel's mask tables for `n_rows` query rows (padded to whole 128-row tiles) that all see
     keys [0, state_len), where spans (row_start, row_end, key_start) give a question's rows and its
-    keys [key_start, key_start + row_end - row_start).
+    keys [key_start, key_start + row_end - row_start). With `state_ranges` [n_rows, 2] each row
+    sees its own state's keys [lo, hi) instead (several requests packed in one pass).
 
-    Returns rows [Tq, 4] float32: (0, S, qs, qe) per row (qs = qe = 0: no question keys), and tiles
-    [1, 1 + 2 * Tq / 128] int32: ceil(S / 512), then each query tile's question key tiles [lo, hi)
-    (lo = hi: none)."""
+    Returns rows [Tq, 4] float32: (lo, hi, qs, qe) per row (qs = qe = 0: no question keys), and
+    tiles [1, 1 + 2 * Tq / 128] int32: ceil(state_len / 512), then each query tile's question key
+    tiles [lo, hi) (lo = hi: none)."""
     if state_len < 1:
         raise ValueError("the kernel needs at least one state key per row")
     tq = -(-n_rows // P) * P
     rows = np.zeros((tq, 4), dtype=np.float32)
     rows[:, 1] = state_len
+    if state_ranges is not None:
+        if (state_ranges[:, 1] <= state_ranges[:, 0]).any():
+            raise ValueError("the kernel needs at least one state key per row")
+        rows[:n_rows, 0:2] = state_ranges
     for r0, r1, k0 in spans:
         rows[r0:r1, 2] = k0
         rows[r0:r1, 3] = k0 + (r1 - r0)
@@ -67,15 +75,24 @@ def attn_tables(
 def batch_tables(
     qid: np.ndarray, state_bucket: int, state_valid: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """attn_tables for one packed pass (neuron.pack / pack_joint): the joint pass's rows are all
-    its tokens (qid STATE for the state's, a question's index, -1 for padding); the split pass's
-    are its question bucket, after a state bucket of `state_bucket` keys whose first
-    state_valid.sum() are the state's. Also returns S as [1] float32."""
+    """attn_tables for one packed pass (neuron.pack / pack_joint / pack_many): the joint pass's
+    rows are all its tokens (qid STATE - r for request r's state, a question's index, -1 for
+    padding; state_valid each token's request, as its state's qid), each row bounded to its own
+    request's state; the split pass's are its question bucket, after a state bucket of
+    `state_bucket` keys whose first state_valid.sum() are the state's. Also returns the total
+    state length S as [1] float32."""
     qid = np.asarray(qid)
+    ranges = None
     if state_bucket == 0:
         from .neuron_model import STATE
 
-        s, base = int((qid == STATE).sum()), 0
+        s, base = int((qid <= STATE).sum()), 0
+        seg = np.asarray(state_valid)
+        if seg.shape == qid.shape and (qid < STATE).any():
+            ranges = np.zeros((len(qid), 2), dtype=np.float32)
+            for code in np.unique(seg):
+                idx = np.nonzero(qid == code)[0]
+                ranges[seg == code] = (idx[0], idx[-1] + 1)
     else:
         s, base = int(np.asarray(state_valid).sum()), state_bucket
     spans: list[tuple[int, int, int]] = []
@@ -85,7 +102,7 @@ def batch_tables(
         for run in np.split(idx, cut):
             r0, r1 = int(run[0]), int(run[-1]) + 1
             spans.append((r0, r1, base + r0))
-    rows, tiles = attn_tables(len(qid), s, spans)
+    rows, tiles = attn_tables(len(qid), s, spans, ranges)
     return rows, tiles, np.array([float(s)], dtype=np.float32)
 
 
@@ -335,8 +352,9 @@ def strands_attention(
     """Attention of the query rows q[row_lo:] under prefix_bidir: q [T, ql, d], k, v [T, kvl, d]
     (the layer's, after norms and rope); rows / tiles from attn_tables and state_len [1] float32
     (the S of the tables), as device tensors. state_keys (static): the keys that can hold the
-    state ([0, state_keys); 0: all T), which attention_cte runs over. Returns [T - row_lo, ql * d]
-    in q's dtype."""
+    state ([0, state_keys); 0: all T), which attention_cte runs over, each row bounded to its own
+    state's keys (rows[:, 0:2]: attention_cte's sequence-packing bounds). Returns
+    [T - row_lo, ql * d] in q's dtype."""
     import torch
 
     from .neuron_moe_nki import lnc
@@ -362,8 +380,9 @@ def strands_attention(
         kc, vc = kt[:, :, :state_keys].contiguous(), vn[:, :state_keys].contiguous()
     else:
         kc, vc = kt, vn
-    bmin = torch.zeros(ql, tq, 1, dtype=torch.float32, device=dev)
-    bmax = state_len.reshape(1, 1, 1).expand(ql, tq, 1).contiguous()
+    del state_len  # rows[:, 1] holds it (or each row's own state end, packed)
+    bmin = rows[:, 0:1].reshape(1, tq, 1).expand(ql, tq, 1).contiguous()
+    bmax = rows[:, 1:2].reshape(1, tq, 1).expand(ql, tq, 1).contiguous()
     import nki.language as nl
 
     o_s, neg_max, recip = cte[(lnc(),)](
