@@ -257,6 +257,54 @@ def test_each_question_is_answered_as_if_alone(ckpt, neuron):
         assert _rel(alone, packed) < SAME, (i, _rel(alone, packed))
 
 
+def test_packed_requests_are_answered_as_if_alone(ckpt, cpu, neuron):
+    """Cross-request packing (max_requests_per_pass 4): three requests' questions in one pass,
+    through forward_many and through concurrent forward calls. Requests that fit one 128-token
+    bucket together run the same graph alone and packed (only masked keys differ): held to
+    SAME. Requests whose pass moves to a larger bucket (another graph): held to twice the CPU's
+    own bf16 error, as other graph changes are."""
+    import threading
+
+    backend = neuron(max_requests_per_pass=4)
+    small = [
+        (s, [q1, q2])
+        for s, q1, q2 in (
+            _random_ids(ckpt, 20, 5, 9, seed=3),
+            _random_ids(ckpt, 7, 13, 1, seed=4),
+            _random_ids(ckpt, 30, 30, 2, seed=5),
+        )
+    ]
+    assert sum(len(s) + sum(map(len, q)) for s, q in small) <= 128
+    alone = [backend.forward_many([r])[0] for r in small]
+    packed = backend.forward_many(small)
+    assert backend.pack_stats["max_requests"] == 3
+    for a, p in zip(alone, packed, strict=True):
+        assert _rel(a, p) < SAME, _rel(a, p)
+    got: dict = {}
+    th = [
+        threading.Thread(target=lambda i=i: got.__setitem__(i, backend.forward(*small[i])))
+        for i in range(3)
+    ]
+    for t in th:
+        t.start()
+    for t in th:
+        t.join()
+    for i, a in enumerate(alone):
+        assert _rel(a, got[i]) < SAME, (i, _rel(a, got[i]))
+    big = [
+        (s, [q1, q2])
+        for s, q1, q2 in (
+            _random_ids(ckpt, 40, 5, 9, seed=6),
+            _random_ids(ckpt, 60, 30, 2, seed=7),
+        )
+    ]
+    packed = backend.forward_many(big)
+    for (s, qs), p in zip(big, packed, strict=True):
+        a = backend.forward_many([(s, qs)])[0]
+        bound = _bf16_bound(cpu, s, qs)
+        assert _rel(a, p) < bound, (_rel(a, p), bound)
+
+
 # c ------------------------------------------------------------------------------------------
 
 

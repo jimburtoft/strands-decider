@@ -194,7 +194,11 @@ def decoder_layer(
     `gather` all-gathers the normed input before each projection, and `reduce` is a
     reduce-scatter back to the slice: the norms and residual adds run on 1/ranks of the tokens.
     With `nki_joint`, the question rows' attention (every row's, in the joint pass) runs in
-    neuron_attn_nki under the tables attn_rows / attn_tiles / attn_state of batch_tables."""
+    neuron_attn_nki under the tables attn_rows / attn_tiles / attn_state of batch_tables.
+    In the joint pass, state_valid is each token's request [T] (neuron.pack_many: several
+    requests in one pass; request r's state tokens have qid STATE - r), and a token sees its own
+    request's state only; one request is the case where every token's is STATE. In the split
+    pass it marks the state bucket's real tokens [Sb]."""
     import torch
 
     sb = state_len
@@ -226,8 +230,13 @@ def decoder_layer(
     elif sb == 0:
         # Joint packing: one bucket of T tokens, the state first (qid STATE), then each
         # question (qid i), then padding (-1). A token sees the state's tokens; a question's
-        # token also sees its own question's. The state's tokens see only the state.
-        allowed = (qid[None, :] == STATE) | ((qid[:, None] == qid[None, :]) & (qid[None, :] >= 0))
+        # token also sees its own question's. The state's tokens see only the state. Several
+        # requests: request r's state (qid STATE - r) and questions follow request r - 1's,
+        # and a token sees only its own request's state (state_valid: each token's request).
+        own = state_valid[:, None] == state_valid[None, :]
+        allowed = ((qid[None, :] <= STATE) & own) | (
+            (qid[:, None] == qid[None, :]) & (qid[None, :] >= 0)
+        )
         bias = torch.where(allowed, zero, neg)  # [T, T]
         chunk = q_chunk if q_chunk and q_chunk < t else t
         outs = []

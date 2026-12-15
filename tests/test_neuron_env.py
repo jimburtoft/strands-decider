@@ -227,3 +227,31 @@ def test_measured_defaults_follow_the_base_model(tmp_path, base, on) -> None:
         assert neuron.measured_default(str(tmp_path), feature) is (base in bases), feature
     assert neuron.measured_default(str(tmp_path), "nki_joint") is on
     assert not neuron.measured_default(str(tmp_path / "missing"), "nki_joint")
+
+
+@pytest.mark.parametrize(
+    ("env", "want"),
+    [
+        ({}, {"max_requests_per_pass": 8}),
+        ({"STRANDS_NEURON_MAX_REQUESTS_PER_PASS": "1"}, {"max_requests_per_pass": 1}),
+        (
+            {"STRANDS_NEURON_PACK_MAX_TOKENS": "2048", "STRANDS_NEURON_PACK_WAIT_MS": "2.5"},
+            {"max_requests_per_pass": 8, "pack_max_tokens": 2048, "pack_wait_ms": 2.5},
+        ),
+    ],
+)
+def test_packing_variables_reach_the_backend(monkeypatch, env, want) -> None:
+    """Cross-request packing is on by default (8 requests per pass); its variables reach the
+    backend's options."""
+    monkeypatch.setattr(neuron, "NeuronBackend", _Stub)
+    monkeypatch.setenv("STRANDS_NEURON_TP", "2")
+    for k in (
+        "STRANDS_NEURON_MAX_REQUESTS_PER_PASS",
+        "STRANDS_NEURON_PACK_MAX_TOKENS",
+        "STRANDS_NEURON_PACK_WAIT_MS",
+    ):
+        monkeypatch.delenv(k, raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    opts = neuron.load_backend("unused", compile=False).opts
+    assert {k: opts[k] for k in want} == want
