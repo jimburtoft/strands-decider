@@ -205,7 +205,8 @@ def pack_joint(
 ) -> dict[str, Any]:
     """One pass's inputs as one bucket: the state, each question after it (at positions
     len(state) onward, as in its own prompt), then padding; `qid` marks each token's part
-    (STATE, a question's index, -1 for padding)."""
+    (STATE, a question's index, -1 for padding) and `state_valid` each token's request (STATE:
+    the only one; pack_many packs several)."""
     from .neuron_model import STATE
 
     s = len(state)
@@ -227,13 +228,88 @@ def pack_joint(
     return {
         "ids": ids,
         "positions": positions,
-        "state_valid": np.ones(1, dtype=bool),
+        "state_valid": np.full(tb, STATE, dtype=np.int32),
         "qid": qid,
         "rows": rows,
         "state_bucket": np.int64(0),
         "question_bucket": np.int64(tb),
         "questions": np.int64(len(questions)),
     }
+
+
+def pack_many(
+    requests: Sequence[tuple[list[int], list[list[int]]]],
+    *,
+    pad_id: int,
+    token_buckets: Sequence[int] = TOKEN_BUCKETS,
+    row_buckets: Sequence[int] = ROW_BUCKETS,
+) -> dict[str, Any]:
+    """Several requests' joint passes as one bucket: request r's state, then its questions (at
+    positions len(state_r) onward, as in their own prompts), then the next request's, then
+    padding. Request r's state tokens have qid STATE - r, the questions are numbered across the
+    requests, and `state_valid` is each token's request, as the qid of its state (padding:
+    request 0's). A token sees its own request's state and, for a question's, its own question,
+    so each question's row is what it is alone; one request packs exactly as pack_joint."""
+    from .neuron_model import STATE
+
+    if len(requests) == 1:
+        ((state, questions),) = requests
+        return pack_joint(
+            state, questions, pad_id=pad_id, token_buckets=token_buckets, row_buckets=row_buckets
+        )
+    total = sum(len(s) + sum(len(q) for q in qs) for s, qs in requests)
+    nq = sum(len(qs) for _, qs in requests)
+    tb = _bucket(total, token_buckets)
+    nb = _bucket(nq, row_buckets)
+    ids = np.full(tb, pad_id, dtype=np.int32)
+    positions = np.zeros(tb, dtype=np.int32)
+    qid = np.full(tb, -1, dtype=np.int32)
+    seg = np.full(tb, STATE, dtype=np.int32)
+    rows = np.zeros(nb, dtype=np.int32)
+    off = g = 0
+    for r, (state, questions) in enumerate(requests):
+        s, code = len(state), STATE - r
+        ids[off : off + s], positions[off : off + s] = state, np.arange(s)
+        qid[off : off + s] = seg[off : off + s] = code
+        off += s
+        for q in questions:
+            ids[off : off + len(q)] = q
+            positions[off : off + len(q)] = s + np.arange(len(q))
+            qid[off : off + len(q)], seg[off : off + len(q)] = g, code
+            rows[g] = off + len(q) - 1
+            off += len(q)
+            g += 1
+    return {
+        "ids": ids,
+        "positions": positions,
+        "state_valid": seg,
+        "qid": qid,
+        "rows": rows,
+        "state_bucket": np.int64(0),
+        "question_bucket": np.int64(tb),
+        "questions": np.int64(nq),
+    }
+
+
+def pass_groups(
+    sizes: Sequence[tuple[int, int]], max_requests: int, max_tokens: int, max_rows: int
+) -> list[list[int]]:
+    """Consecutive runs of requests, given each one's (tokens, questions), that share a pass: at
+    most `max_requests` of them, `max_tokens` tokens and `max_rows` questions together. A request
+    over the limits on its own gets a pass of its own."""
+    out: list[list[int]] = []
+    cur: list[int] = []
+    tokens = rows = 0
+    for i, (t, n) in enumerate(sizes):
+        if cur and (len(cur) >= max_requests or tokens + t > max_tokens or rows + n > max_rows):
+            out.append(cur)
+            cur, tokens, rows = [], 0, 0
+        cur.append(i)
+        tokens += t
+        rows += n
+    if cur:
+        out.append(cur)
+    return out
 
 
 def passes(questions: list[list[int]], max_tokens: int, max_rows: int) -> list[list[int]]:
@@ -297,6 +373,18 @@ class _HostBlas:
             return np.asarray(a @ b)
 
 
+class _Waiting:
+    """A request queued for a packed pass, and its result."""
+
+    def __init__(self, state: list[int], questions: list[list[int]]):
+        self.state, self.questions = state, questions
+        self.tokens = len(state) + sum(len(q) for q in questions)
+        self.arrived = time.monotonic()
+        self.done = threading.Event()
+        self.rows: np.ndarray | None = None
+        self.error: BaseException | None = None
+
+
 class NeuronBackend:
     """A `strands_decider.decision.DecisionBackend` on Trainium2: Gemma 4's text decoder split
     over `tp` NeuronCores. `forward` may be called from several threads; calls take turns."""
@@ -337,6 +425,15 @@ class NeuronBackend:
         self.token_buckets = (
             TOKEN_BUCKETS_FINE if (opts or {}).get("fine_buckets") else TOKEN_BUCKETS
         )
+        # Cross-request packing (STRANDS_NEURON_MAX_REQUESTS_PER_PASS etc.): concurrent requests
+        # whose joint passes fit together share one device pass (pack_many).
+        self.max_requests_per_pass = max(1, int((opts or {}).get("max_requests_per_pass", 1)))
+        self.pack_max_tokens = int((opts or {}).get("pack_max_tokens", 4096))
+        self.pack_wait_s = float((opts or {}).get("pack_wait_ms", 0.0)) / 1e3
+        self._queue: list[_Waiting] = []
+        self._queued = threading.Condition()
+        self._packer: threading.Thread | None = None
+        self.pack_stats = {"passes": 0, "requests": 0, "max_requests": 0}
         self._lock = threading.Lock()
         self._req = 0
         self.last_timings: dict[str, float] = {}
@@ -424,7 +521,133 @@ class NeuronBackend:
             "compiled": self.compiled,
             "state_buckets": list(self.state_buckets),
             "question_buckets": list(self.question_buckets),
+            "packing": {
+                "max_requests_per_pass": self.max_requests_per_pass,
+                "max_tokens": self.pack_max_tokens,
+                "wait_ms": self.pack_wait_s * 1e3,
+                **self.pack_stats,
+            },
         }
+
+    @property
+    def default_concurrency(self) -> int:
+        """Requests a decision engine lets in at once by default: 1, or with cross-request
+        packing twice max_requests_per_pass (a pass's worth queued while one runs)."""
+        k = self.max_requests_per_pass
+        return 1 if k <= 1 else 2 * k
+
+    def _packable(self, state: list[int], questions: list[list[int]]) -> bool:
+        """A text request that is one joint pass of at most pack_max_tokens tokens."""
+        tokens = len(state) + sum(len(q) for q in questions)
+        return (
+            len(state) <= self.joint_max
+            and tokens <= min(self.pack_max_tokens, self.token_buckets[-1])
+            and 0 < len(questions) <= self.row_buckets[-1]
+        )
+
+    def forward_many(
+        self, requests: Sequence[tuple[list[int], list[list[int]]]]
+    ) -> list[np.ndarray]:
+        """`forward` of each (state, questions) text request, packing consecutive requests that
+        fit together (at most max_requests_per_pass, pack_max_tokens tokens) into one pass each.
+        Each request's rows are what `forward` gives it alone, up to rounding."""
+        out: list[np.ndarray | None] = [None] * len(requests)
+        can = [self.max_requests_per_pass > 1 and self._packable(s, q) for s, q in requests]
+        i = 0
+        while i < len(requests):
+            if not can[i]:
+                out[i] = self.forward(*requests[i])
+                i += 1
+                continue
+            j = i
+            while j < len(requests) and can[j]:
+                j += 1
+            run = list(range(i, j))
+            sizes = [(len(s) + sum(map(len, q)), len(q)) for s, q in (requests[k] for k in run)]
+            for grp in pass_groups(
+                sizes, self.max_requests_per_pass, self.pack_max_tokens, self.row_buckets[-1]
+            ):
+                with self._lock:
+                    hidden = self._run_packed([requests[run[g]] for g in grp])
+                for g, h in zip(grp, hidden, strict=True):
+                    out[run[g]] = self.readout(h) if self.applies_readout else h
+            i = j
+        return [x for x in out if x is not None]
+
+    def _run_packed(self, reqs: Sequence[tuple[list[int], list[list[int]]]]) -> list[np.ndarray]:
+        """One pass of several requests (the lock held): each request's hidden rows, float32."""
+        batch = pack_many(
+            reqs, pad_id=self.pad_id, token_buckets=self.token_buckets, row_buckets=self.row_buckets
+        )
+        out, t = self._run(batch)
+        self.last_timings = dict(t)
+        self.pack_stats["passes"] += 1
+        self.pack_stats["requests"] += len(reqs)
+        self.pack_stats["max_requests"] = max(self.pack_stats["max_requests"], len(reqs))
+        rows, off = [], 0
+        for _, qs in reqs:
+            rows.append(np.asarray(out[off : off + len(qs)], dtype=np.float32))
+            off += len(qs)
+        return rows
+
+    def _forward_queued(self, state: list[int], questions: list[list[int]]) -> np.ndarray:
+        """Queues the request for the packer thread and waits for its rows."""
+        w = _Waiting(state, questions)
+        with self._queued:
+            if self._packer is None:
+                self._packer = threading.Thread(
+                    target=self._pack_loop, name="strands-neuron-packer", daemon=True
+                )
+                self._packer.start()
+            self._queue.append(w)
+            self._queued.notify_all()
+        w.done.wait()
+        if w.error is not None:
+            raise w.error
+        assert w.rows is not None
+        return w.rows
+
+    def _take(self) -> list[_Waiting] | None:
+        """The next pass's requests: the queue's head and those after it that fit with it, once
+        max_requests_per_pass are queued or pack_wait_ms has passed since the head arrived."""
+        with self._queued:
+            while not self._queue and not getattr(self, "_closed", False):
+                self._queued.wait(1.0)
+            if not self._queue:
+                return None
+            deadline = self._queue[0].arrived + self.pack_wait_s
+            while len(self._queue) < self.max_requests_per_pass and not getattr(
+                self, "_closed", False
+            ):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                self._queued.wait(left)
+            sizes = [(w.tokens, len(w.questions)) for w in self._queue]
+            n = len(
+                pass_groups(
+                    sizes, self.max_requests_per_pass, self.pack_max_tokens, self.row_buckets[-1]
+                )[0]
+            )
+            take, self._queue = self._queue[:n], self._queue[n:]
+            return take
+
+    def _pack_loop(self) -> None:
+        while not getattr(self, "_closed", False):
+            take = self._take()
+            if not take:
+                continue
+            try:
+                with self._lock:
+                    rows = self._run_packed([(w.state, w.questions) for w in take])
+            except BaseException as e:  # delivered to each waiting caller
+                for w in take:
+                    w.error = e
+                    w.done.set()
+                continue
+            for w, r in zip(take, rows, strict=True):
+                w.rows = r
+                w.done.set()
 
     def forward(
         self, state: list[int], questions: list[list[int]], images: Sequence[RenderedImage] = ()
@@ -433,6 +656,10 @@ class NeuronBackend:
         the final-norm hidden state at each question's last token, float32, [questions, hidden]."""
         if images:
             raise ValueError(NO_VISION)
+        if self.max_requests_per_pass > 1 and self._packable(state, questions):
+            # Shares a pass with the requests queued with it (the packer thread).
+            hidden = self._forward_queued(state, questions)
+            return self.readout(hidden) if self.applies_readout else hidden
         rows: list[np.ndarray] = []
         timings: dict[str, float] = {}
         with self._lock:
@@ -506,6 +733,22 @@ class NeuronBackend:
             out[f"{s}/{qt}/{nq}"] = time.time() - t
         return out
 
+    def warm_packed(self) -> dict[str, float]:
+        """With cross-request packing: one pass in every joint token bucket up to
+        pack_max_tokens, so that a packed pass never loads or compiles a graph mid-request (a
+        packed pass lands in buckets its requests alone don't reach)."""
+        out = {}
+        for tb in self.token_buckets:
+            if tb > min(self.pack_max_tokens, self.joint_max + self.question_buckets[-1]):
+                break
+            t = time.time()
+            # Every row bucket too (the final norm's graph): 1 question, then each bucket's most.
+            for nq in (1, *(r for r in self.row_buckets if r < tb // 2)):
+                with self._lock:
+                    self._run_packed([([self.pad_id] * (tb - nq), [[self.pad_id]] * nq)])
+            out[f"packed/{tb}"] = time.time() - t
+        return out
+
     def profile(
         self,
         state: list[int],
@@ -544,6 +787,9 @@ class NeuronBackend:
         if getattr(self, "_closed", False):
             return
         self._closed = True
+        if hasattr(self, "_queued"):
+            with self._queued:
+                self._queued.notify_all()
         if hasattr(self, "_conns"):
             try:
                 self._send(("stop",))
@@ -615,6 +861,15 @@ def load_backend(
     # STRANDS_NEURON_PORT (the old process-group port) is ignored: the ranks meet through a file.
     if os.environ.get("STRANDS_NEURON_BUCKETS", "default") == "fine":
         opts["fine_buckets"] = True
+    # Cross-request packing, on by default: up to 8 queued requests (4,096 tokens together) share
+    # a device pass, taking what is queued (no wait). One trn2 device, 26B-A4B, JevBench 1 q at 8
+    # closed-loop clients: +49 % (LNC=1 TP8), +51 % (LNC=2 TP4); Typed +43 %; 1-2 clients and
+    # 30-question requests unchanged. STRANDS_NEURON_MAX_REQUESTS_PER_PASS=1 turns it off.
+    opts["max_requests_per_pass"] = int(os.environ.get("STRANDS_NEURON_MAX_REQUESTS_PER_PASS", 8))
+    if v := os.environ.get("STRANDS_NEURON_PACK_MAX_TOKENS"):
+        opts["pack_max_tokens"] = int(v)
+    if v := os.environ.get("STRANDS_NEURON_PACK_WAIT_MS"):
+        opts["pack_wait_ms"] = float(v)
     env: dict[str, str] = {}
     if v := os.environ.get("STRANDS_NEURON_CORES"):  # such as 16-31: rank r takes the r-th
         env["NEURON_RT_VISIBLE_CORES"] = v
@@ -633,4 +888,10 @@ def load_backend(
             shapes = [_warm_shape(w) for w in warm.split(",")]
         shapes = [w for w in shapes if w[0] + w[1] // max(1, w[2]) <= max_length]
         backend.warm_s = backend.warm(shapes)
+    # Packed passes reach every bucket up to the pack budget, so with packing on those are warmed
+    # too: STRANDS_NEURON_PACK_WARM=1 / 0 forces it on / off; by default it follows
+    # STRANDS_NEURON_WARM (none: off).
+    pack_warm = os.environ.get("STRANDS_NEURON_PACK_WARM", "0" if warm == "none" else "1")
+    if compile and backend.max_requests_per_pass > 1 and pack_warm == "1":
+        backend.warm_s.update(backend.warm_packed())
     return backend
