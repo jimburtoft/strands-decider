@@ -275,7 +275,7 @@ def create_app(
             max_batch_tokens=max_batch_tokens,
             max_length=max_length,
             model_name=resolved_name,
-            max_concurrency=max_concurrency or 1,
+            max_concurrency=max_concurrency,
             queue_timeout=queue_timeout,
             revision=revision,
             device_map=device_map,

@@ -124,7 +124,8 @@ def serve_cmd(
         min=1,
         help="Run at most N requests on the model at once; the rest wait. v1 model checkpoints: no "
         "cap beyond the 40-thread worker pool by default, and a waiting request holds no thread or "
-        "GPU memory. Other model checkpoints: 1 by default, and a request waits up to "
+        "GPU memory. Other model checkpoints: 1 by default (Neuron with "
+        "STRANDS_NEURON_MAX_REQUESTS_PER_PASS=K > 1: 2K), and a request waits up to "
         "--queue-timeout.",
     ),
     dtype: str | None = typer.Option(
