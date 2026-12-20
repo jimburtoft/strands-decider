@@ -18,6 +18,7 @@ from __future__ import annotations
 from typing import Any
 
 PREFIX = "model."
+TOWER_WEIGHT = PREFIX + "vision_tower.patch_embedder.input_proj.weight"
 LAYER_NAMES = (
     "ln_in",
     "w_q",
@@ -198,6 +199,44 @@ class VisionTables:
             "pos": clamped,
             "pool": pool.t().contiguous(),
         }
+
+
+def vision_problem(path: str, world: int) -> str | None:
+    """Why the checkpoint at `path` can't run its vision tower over `world` ranks, or None when it
+    can. Decided once on the host, before any rank starts, from what the ranks would load:
+    decision_config.json must take images, the config must have a vision tower and the weights
+    its tensors; the tower's heads and MLP columns must split evenly over the ranks (16 heads and
+    4,304 columns: up to 16 ranks, not 32 or 64); clipped linears (E2B, E4B) are not supported."""
+    import json
+    import os
+
+    import transformers
+
+    from ..core import DecisionConfig
+    from ..core.config import IMAGE
+
+    if IMAGE not in DecisionConfig.load(path).inputs:
+        return "its decision_config.json takes no images"
+    vc = getattr(transformers.AutoConfig.from_pretrained(path), "vision_config", None)
+    if vc is None:
+        return "it has no vision tower"
+    index = os.path.join(path, "model.safetensors.index.json")
+    try:
+        with open(index) as f:
+            names = json.load(f)["weight_map"]
+    except (OSError, KeyError, ValueError):
+        return "its weight index can't be read"
+    if TOWER_WEIGHT not in names:
+        return "its weights have no vision tower"
+    if getattr(vc, "use_clipped_linears", False):
+        return "its vision tower uses clipped linears, which the Neuron backend doesn't run"
+    heads, inter = int(vc.num_attention_heads), int(vc.intermediate_size)
+    if heads % world or inter % world:
+        return (
+            f"its vision tower ({heads} heads, {inter} MLP columns) doesn't split over "
+            f"{world} NeuronCores"
+        )
+    return None
 
 
 def load_vision(

@@ -143,3 +143,101 @@ def test_vision_layer_ranks_sum_to_one_rank(tmp_path) -> None:
     [x.join() for x in th]
     np.testing.assert_allclose(out[0].numpy(), want.numpy(), rtol=1e-4, atol=1e-4)
     np.testing.assert_allclose(out[1].numpy(), want.numpy(), rtol=1e-4, atol=1e-4)
+
+
+def _vision_ckpt(tmp_path, **decision):
+    path = model_checkpoint(tmp_path / "ckpt", GEMMA4_VISION, decision=decision or None)
+    _index(path)
+    return path
+
+
+def test_vision_problem_allows_a_tower_that_splits(tmp_path) -> None:
+    """The tiny tower (2 heads, 64 MLP columns) splits over 1 and 2 ranks."""
+    from strands_decider.backends.neuron_vision import vision_problem
+
+    path = _vision_ckpt(tmp_path)
+    assert vision_problem(str(path), 1) is None
+    assert vision_problem(str(path), 2) is None
+
+
+def test_vision_problem_names_a_split_it_cant_make(tmp_path) -> None:
+    """A tower whose heads or MLP columns don't divide the ranks (the 26B-A4B's 16 heads and 4,304
+    columns at TP 32 or 64; here 2 heads at 4) is a reason to refuse images, not a load error."""
+    from strands_decider.backends.neuron_vision import vision_problem
+
+    path = _vision_ckpt(tmp_path)
+    why = vision_problem(str(path), 4)
+    assert why is not None and "doesn't split over 4" in why
+
+
+def test_vision_problem_checks_inputs_weights_and_clipped_linears(tmp_path) -> None:
+    import json
+
+    from strands_decider.backends.neuron_vision import TOWER_WEIGHT, vision_problem
+
+    text_only = _vision_ckpt(tmp_path / "a", inputs=["text"])
+    assert "takes no images" in vision_problem(str(text_only), 1)
+
+    no_weights = _vision_ckpt(tmp_path / "b")
+    index = json.loads((no_weights / "model.safetensors.index.json").read_text())
+    index["weight_map"] = {k: v for k, v in index["weight_map"].items() if "vision_tower" not in k}
+    (no_weights / "model.safetensors.index.json").write_text(json.dumps(index))
+    assert TOWER_WEIGHT not in index["weight_map"]
+    assert "no vision tower" in vision_problem(str(no_weights), 1)
+
+    clipped = _vision_ckpt(tmp_path / "c")
+    cfg = json.loads((clipped / "config.json").read_text())
+    cfg["vision_config"]["use_clipped_linears"] = True
+    (clipped / "config.json").write_text(json.dumps(cfg))
+    assert "clipped linears" in vision_problem(str(clipped), 1)
+
+
+@pytest.mark.parametrize(
+    ("tp", "opts", "takes"),
+    [
+        (1, {"vision": True}, True),
+        (4, {"vision": True}, False),  # 2 heads don't split over 4 ranks: NO_VISION, a warning
+        (1, {"vision": False}, False),
+        (1, {}, False),  # the tiny checkpoint's base model is not among the measured ones
+    ],
+)
+def test_the_backend_falls_back_to_no_vision(tmp_path, monkeypatch, tp, opts, takes) -> None:
+    """NeuronBackend decides once, on the host, whether its ranks load the tower; when they
+    can't, it starts without it (images get 422 NO_VISION) and warns why. The ranks are stubbed:
+    no worker process starts."""
+    import warnings
+
+    from strands_decider.backends import neuron
+    from strands_decider.core import NO_VISION
+
+    seen: dict = {}
+
+    class _Proc:
+        def __init__(self, target, args, daemon):
+            seen["vision"] = args[4]["vision"]
+
+        def start(self):
+            pass
+
+        def is_alive(self):
+            return False
+
+        def join(self, timeout=None):
+            pass
+
+    import multiprocessing
+
+    ctx = multiprocessing.get_context("spawn")
+    monkeypatch.setattr(ctx, "Process", _Proc)
+    monkeypatch.setattr(neuron.NeuronBackend, "_get", lambda self, timeout: ("ready",))
+    path = _vision_ckpt(tmp_path)
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        b = neuron.NeuronBackend(str(path), tp=tp, compile=False, opts=dict(opts))
+    try:
+        assert b.takes_images is takes and seen["vision"] is takes
+        assert (b.image_problem is None) if takes else (b.image_problem == NO_VISION)
+        if tp == 4:
+            assert any("doesn't split over 4" in str(x.message) for x in w)
+    finally:
+        b.close()
