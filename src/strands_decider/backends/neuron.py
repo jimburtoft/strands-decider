@@ -61,7 +61,7 @@ CC_FLAGS = "--tensorizer-options='--enable-ccop-compute-overlap --cc-pipeline-ti
 MEASURED: dict[str, tuple[str, ...]] = {
     "nki_joint": ("google/gemma-4-26B-A4B-it", "google/gemma-4-31B-it"),
     "packing": ("google/gemma-4-26B-A4B-it", "google/gemma-4-31B-it"),
-    "vision": ("google/gemma-4-26B-A4B-it",),
+    "vision": ("google/gemma-4-26B-A4B-it", "google/gemma-4-31B-it"),
 }
 CLOSED = "the Neuron backend is closed"
 
