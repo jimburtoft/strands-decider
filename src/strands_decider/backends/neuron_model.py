@@ -34,6 +34,21 @@ import numpy as np
 
 PREFIX = "model.language_model."
 STATE = -2  # joint packing's qid of a state token
+VISION_LAYER_NAMES = (
+    "ln_in",
+    "w_q",
+    "w_k",
+    "w_v",
+    "w_o",
+    "q_norm",
+    "k_norm",
+    "ln_post_attn",
+    "ln_pre_ff",
+    "w_gate",
+    "w_up",
+    "w_down",
+    "ln_post_ff",
+)
 NEG = -1.0e9  # an additive mask value: finite, so a fully masked padding row can't make a NaN
 
 
@@ -741,6 +756,19 @@ def embed(
     return (*out, *ns, *sh)
 
 
+def splice(h: Any, img: Any, where: Any, *, world: int, rank: int) -> Any:
+    """The state's image placeholders' embeddings replaced by the image's soft tokens:
+    h [T / world, D] this rank's slice of the embeddings (sequence parallelism), img [N, D] every
+    image's soft tokens in prompt order, where [T] int32: each prompt token's soft-token row, -1
+    for text. As Gemma4Model.forward's masked_scatter of the image features."""
+    import torch
+
+    n = h.shape[0]
+    w = where[rank * n : (rank + 1) * n] if world > 1 else where
+    rows = torch.index_select(img, 0, torch.clamp(w, min=0))
+    return torch.where((w >= 0)[:, None], rows.to(h.dtype), h)
+
+
 def final(
     h: Any, rows: Any, norm: Any, *, eps: float, gather: Any = None, at_rows: bool = False
 ) -> Any:
@@ -795,6 +823,12 @@ class Shards:
 
     def has(self, key: str) -> bool:
         return PREFIX + key in self.where
+
+    def has_full(self, name: str) -> bool:
+        return name in self.where
+
+    def get_full(self, name: str) -> Any:
+        return self.files[self.where[name]].get_slice(name)[:]
 
     def get(
         self, key: str, rows: tuple[int, int] | None = None, cols: tuple[int, int] | None = None
@@ -1012,6 +1046,20 @@ class Rank:
             proj = sh.get("per_layer_model_projection.weight").t()
             self.ple_proj = proj.to(bf16).contiguous().to(dev)
             self.ple_norm = sh.get("per_layer_projection_norm.weight").to(bf16).to(dev)
+        # The vision tower (~0.4 B parameters): each encoder layer split over the ranks by heads
+        # and MLP columns; every rank splices the soft tokens into its own token slice.
+        self.vision: dict[str, Any] | None = None
+        vc = getattr(config, "vision_config", None)
+        if (
+            opts.get("vision")
+            and vc is not None
+            and sh.has_full("model.vision_tower.patch_embedder.input_proj.weight")
+        ):
+            from .neuron_vision import VisionTables, load_vision
+
+            self.vision = load_vision(sh.get_full, vc, bf16, dev, world, rank)
+            self.vision_cfg = vc
+            self.vision_tables = VisionTables(vc, bf16)
 
         # cos and sin tables from transformers' own rotary embedding, as the reference computes
         # them (float32, then bf16), for every position a bucket can hold.
@@ -1051,6 +1099,25 @@ class Rank:
                 ple_dim=self.ple_dim,
                 eps=self.eps,
             )
+        elif kind == "splice":
+            f = functools.partial(splice, world=self.world, rank=self.rank)
+        elif kind in ("v_patch", "v_layer", "v_pool"):
+            from .neuron_vision import vision_layer, vision_patch, vision_pool
+
+            vc = self.vision_cfg
+            if kind == "v_patch":
+                f = vision_patch
+            elif kind == "v_layer":
+                f = functools.partial(
+                    vision_layer,
+                    heads=int(vc.num_attention_heads) // self.world,
+                    eps=float(vc.rms_norm_eps),
+                    reduce=self.allreduce,
+                )
+            else:
+                f = functools.partial(
+                    vision_pool, root=float(vc.hidden_size) ** 0.5, eps=float(vc.rms_norm_eps)
+                )
         elif kind == "final":
             f = functools.partial(final, eps=self.eps, gather=gat, at_rows=shared)
         elif kind == "rows":
@@ -1147,6 +1214,15 @@ class Rank:
             self.sin_f,
             ple,
         )
+        imgs: dict[str, Any] | None = batch.get("images")  # type: ignore[assignment]
+        if imgs is not None:
+            h = self._timed(
+                ("splice", sb + pb, int(imgs["where_n"])),
+                timings,
+                h,
+                self._image_rows(imgs, timings),
+                torch.from_numpy(imgs["where"]).to(dev),
+            )
         ple_ns, ple_sh = ples[:ns], ples[ns:]
         # The last non-shared layer of each type stores the keys and values the shared ones reuse.
         stores = {
@@ -1249,6 +1325,50 @@ class Rank:
         timings["forward_s"] = time.time() - t0
         return res, timings
 
+    def _image_rows(self, imgs: dict[str, Any], timings: dict[str, float]) -> Any:
+        """Every image's soft tokens [N, D] in prompt order, from the vision tower (one image at a
+        time: each padded to the processor's fixed patch count, so one graph shape)."""
+        import torch
+
+        if self.vision is None:
+            raise ValueError("this rank has no vision tower")
+        t0 = time.time()
+        v, dev, out = self.vision, self.device, []
+        for px, pos, n in zip(imgs["pixels"], imgs["positions"], imgs["soft"], strict=True):
+            soft = int(px.shape[0]) // (int(self.vision_cfg.pooling_kernel_size) ** 2)
+            tb = self.vision_tables(torch.from_numpy(pos), soft)
+            pxd = torch.from_numpy(px).to(dev)
+            cos, sin = tb["cos"].to(dev), tb["sin"].to(dev)
+            pad, bias = tb["pad"].to(dev), tb["bias"].to(dev)
+            h = self._timed(
+                ("v_patch", soft), timings, pxd, tb["pos"].to(dev), pad, v["w_in"], v["table"]
+            )
+            for lw in v["layers"]:
+                h = self._timed(
+                    ("v_layer", soft),
+                    timings,
+                    h,
+                    cos,
+                    sin,
+                    bias,
+                    *[lw[k] for k in VISION_LAYER_NAMES],
+                )
+            o = self._timed(
+                ("v_pool", soft),
+                timings,
+                h,
+                pad,
+                tb["pool"].to(dev),
+                v["std_bias"],
+                v["std_scale"],
+                v["w_proj"],
+            )
+            out.append(o[: int(n)])
+        if self.on_neuron:
+            torch.neuron.synchronize()
+        timings["vision_s"] = timings.get("vision_s", 0.0) + time.time() - t0
+        return torch.cat(out) if len(out) > 1 else out[0]
+
     def _timed(self, key: tuple[Any, ...], timings: dict[str, float], *args: Any) -> Any:
         """Runs the graph for `key`, timing its first call (the compile) per bucket."""
         import torch
@@ -1257,7 +1377,7 @@ class Rank:
             name = f"{key[0]}{len(key[1])}/" + "/".join(map(str, key[2:]))
         else:
             name = "/".join(map(str, key))
-        if key[0] in ("embed", "final"):
+        if key[0] in ("embed", "final", "splice", "v_patch", "v_layer", "v_pool"):
             fn = self._fn((key[0],))
         elif key[0] in ("rows", "shared"):
             fn = self._fn(key[:2])
