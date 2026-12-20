@@ -63,11 +63,13 @@ picked automatically.
 ### AWS Trainium2 (`--device neuron`)
 
 The Neuron backend splits a v2 model checkpoint's text decoder over several
-NeuronCores by tensor parallelism, one worker process per core. A checkpoint
-with a vision tower (the 26B-A4B) also takes images: the tower's encoder layers
-split over the same cores, its soft tokens replace the state's image
-placeholders (`STRANDS_NEURON_VISION=0` turns it off; images then get 422). It
-runs bfloat16, always encodes the state
+NeuronCores by tensor parallelism, one worker process per core. The 26B-A4B
+also takes images: its vision tower's encoder layers split over the same cores
+and its soft tokens replace the state's image placeholders. Other checkpoints,
+a vision tower that doesn't split over the copy's cores (its 16 heads and 4,304
+MLP columns: at most 16 cores, so not the 1 x 64 layout), and
+`STRANDS_NEURON_VISION=0` start without it, with a warning: images then get
+422. It runs bfloat16, always encodes the state
 once per pass, and serves prompts up to the checkpoint's validated length
 (32,768 tokens for the v2 models). A mixture-of-experts checkpoint (26B-A4B)
 also splits its experts over the cores, and uses all 64 NeuronCores of a
@@ -255,7 +257,7 @@ CKPT=StrandsAgents/strands-decider-26B-A4B-gemma4-v2-2611 CORES=8 COPIES=16 OUT=
 | `STRANDS_NEURON_PACK_MAX_TOKENS` | `4096` | Most tokens of one packed pass, at most the largest joint bucket (16,384; the backend refuses a larger value at start-up). Requests longer than this (or past `STRANDS_NEURON_JOINT_MAX`, or with images) run alone. |
 | `STRANDS_NEURON_PACK_WAIT_MS` | `0` | How long the first queued request waits for others to join its pass. `0` takes what is already queued. |
 | `STRANDS_NEURON_PACK_WARM` | `1` unless `STRANDS_NEURON_WARM=none` | With packing on, compile (or load) every joint bucket up to `STRANDS_NEURON_PACK_MAX_TOKENS` at load: a packed pass lands in buckets its requests alone don't reach. 26B-A4B, 4 cores, fine buckets: it adds about 90 s to a start from a warm compile cache (120 -> 211 s) and about 20 minutes to a cold one (656 -> 1,908 s); without it, the first 224 requests at 8 clients took 76 s instead of 12 s from a warm cache (p95 13 s) and 47 minutes from a cold one, compiling or loading those buckets mid-request. `0` skips it. |
-| `STRANDS_NEURON_VISION` | `1` | `0` leaves out the vision tower: image requests get 422 (NO_VISION). With it, each image is padded to 2,520 patches (280 soft tokens) and encoded before the pass: about 60-80 ms per image on 8 NeuronCores (26B-A4B). |
+| `STRANDS_NEURON_VISION` | `1` for the 26B-A4B, else `0` | `0` leaves out the vision tower: image requests get 422 (NO_VISION). `1` loads it when the checkpoint's `decision_config.json` takes images, its weights have the tower, the tower's heads and MLP columns split over `STRANDS_NEURON_TP` and it has no clipped linears; otherwise the server starts without it and warns why. With it, each image is padded to 2,520 patches (280 soft tokens) and encoded before the pass: about 60-80 ms per image on 8 NeuronCores (26B-A4B). |
 
 ## Flags worth knowing
 
