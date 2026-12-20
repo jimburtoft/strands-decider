@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import threading
+import time
 import warnings
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -114,13 +115,22 @@ class DecisionEngine:
         except ValueError as e:
             raise RequestRefused(str(e)) from e
         questions = [list(q.question_ids) for q in rendered.questions.values()]
+        deadline = time.monotonic() + self.queue_timeout
         if not self._slots.acquire(timeout=self.queue_timeout):
             raise EngineBusy(
                 f"the engine is busy: no slot came free in {self.queue_timeout:g} s "
                 f"({self.max_concurrency} request(s) at a time)"
             )
         try:
-            rows = self.backend.forward(list(rendered.state_ids), questions, rendered.images)
+            if getattr(self.backend, "takes_deadline", False):
+                # A backend that queues requests behind its own lock (the Neuron backend's
+                # cross-request packing) waits there until the same deadline, then EngineBusy.
+                forward: Any = self.backend.forward
+                rows = forward(
+                    list(rendered.state_ids), questions, rendered.images, deadline=deadline
+                )
+            else:
+                rows = self.backend.forward(list(rendered.state_ids), questions, rendered.images)
         finally:
             self._slots.release()
         # A backend that applies the readout itself returns probabilities (core: weight=None).

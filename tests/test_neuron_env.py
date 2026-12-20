@@ -241,9 +241,10 @@ def test_measured_defaults_follow_the_base_model(tmp_path, base, on) -> None:
     ],
 )
 def test_packing_variables_reach_the_backend(monkeypatch, env, want) -> None:
-    """Cross-request packing is on by default (8 requests per pass); its variables reach the
-    backend's options."""
+    """Cross-request packing is on by default (8 requests per pass) for the checkpoints it was
+    measured on; its variables reach the backend's options."""
     monkeypatch.setattr(neuron, "NeuronBackend", _Stub)
+    monkeypatch.setattr(neuron, "measured_default", lambda path, feature: True)
     monkeypatch.setenv("STRANDS_NEURON_TP", "2")
     for k in (
         "STRANDS_NEURON_MAX_REQUESTS_PER_PASS",
@@ -255,3 +256,30 @@ def test_packing_variables_reach_the_backend(monkeypatch, env, want) -> None:
         monkeypatch.setenv(k, v)
     opts = neuron.load_backend("unused", compile=False).opts
     assert {k: opts[k] for k in want} == want
+
+
+def test_packing_is_off_by_default_for_unmeasured_checkpoints(monkeypatch) -> None:
+    monkeypatch.setattr(neuron, "NeuronBackend", _Stub)
+    monkeypatch.setattr(neuron, "measured_default", lambda path, feature: False)
+    monkeypatch.setenv("STRANDS_NEURON_TP", "2")
+    monkeypatch.delenv("STRANDS_NEURON_MAX_REQUESTS_PER_PASS", raising=False)
+    assert neuron.load_backend("unused", compile=False).opts["max_requests_per_pass"] == 1
+    monkeypatch.setenv("STRANDS_NEURON_MAX_REQUESTS_PER_PASS", "8")
+    assert neuron.load_backend("unused", compile=False).opts["max_requests_per_pass"] == 8
+
+
+@pytest.mark.parametrize("tokens", [0, 99999])
+def test_pack_max_tokens_must_fit_the_largest_joint_bucket(tmp_path, tokens) -> None:
+    """STRANDS_NEURON_PACK_MAX_TOKENS past the largest joint bucket (or not positive) is refused
+    when the backend is built, before any worker starts."""
+    pytest.importorskip("transformers")
+    from decision_support import model_checkpoint
+
+    path = model_checkpoint(tmp_path / "ckpt")
+    with pytest.raises(ValueError, match="PACK_MAX_TOKENS"):
+        neuron.NeuronBackend(
+            str(path),
+            tp=1,
+            compile=False,
+            opts={"pack_max_tokens": tokens, "applies_readout": False},
+        )
