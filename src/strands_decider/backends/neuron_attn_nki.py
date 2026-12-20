@@ -5,8 +5,10 @@ state's keys [0, S) and, for a question's row, its own question's keys [qs, qe):
 ranges. `_attend` (neuron_model) computes the full [T, T] score matrix under a [T, T] mask; with
 many questions most of it is masked. `strands_attention` runs it in two NKI calls instead:
 
-1. The NKI Library's attention_cte over every query row and the state's keys only (each row bounded
-   to [0, S)), returning its float32 output and softmax statistics (cache_softmax).
+1. The NKI Library's attention_cte over every query row and the keys that can hold the state (all
+   of the pass's keys in the joint pass), each row bounded to the state's keys [0, S) by
+   bound_min / bound_max so that the keys past it weigh nothing, returning its float32 output and
+   softmax statistics (cache_softmax).
 2. `strands_merge` (this module's kernel): for each 128-row query tile, a runtime loop
    (nl.fori_loop) over the 512-key tiles that hold the tile's rows' questions (one to three for
    short questions; none for the state's and padding rows). Each key tile: q k^T over the head
@@ -42,8 +44,7 @@ def attn_tables(
     keys [key_start, key_start + row_end - row_start).
 
     Returns rows [Tq, 4] float32: (0, S, qs, qe) per row (qs = qe = 0: no question keys), and tiles
-    [1, 1 + 2 * Tq / 128] int32: ceil(S / 512), then each query tile's question key tiles [lo, hi)
-    (lo = hi: none)."""
+    [1, 2 * Tq / 128] int32: each query tile's question key tiles [lo, hi) (lo = hi: none)."""
     if state_len < 1:
         raise ValueError("the kernel needs at least one state key per row")
     tq = -(-n_rows // P) * P
@@ -53,14 +54,13 @@ def attn_tables(
         rows[r0:r1, 2] = k0
         rows[r0:r1, 3] = k0 + (r1 - r0)
     nt = tq // P
-    tiles = np.zeros((1, 1 + 2 * nt), dtype=np.int32)
-    tiles[0, 0] = -(-state_len // KT)
+    tiles = np.zeros((1, 2 * nt), dtype=np.int32)
     for t in range(nt):
         r = rows[t * P : (t + 1) * P]
         q = r[r[:, 3] > r[:, 2]]
         if len(q):
-            tiles[0, 1 + 2 * t] = int(np.min(q[:, 2])) // KT
-            tiles[0, 2 + 2 * t] = -(-int(np.max(q[:, 3])) // KT)
+            tiles[0, 2 * t] = int(np.min(q[:, 2])) // KT
+            tiles[0, 2 * t + 1] = -(-int(np.max(q[:, 3])) // KT)
     return rows, tiles
 
 
@@ -102,7 +102,7 @@ def _build_kernel(ncores: int = 1) -> Any:
         multiple of 512); v [NKV, Tk, d] bf16; o_s [NQ, Tq, d] float32, neg_max and recip
         [NQ, 128, Tq/128] float32: attention_cte's normalised output over the state's keys and its
         softmax statistics (cache_softmax: row 128 g + p at [., p, g]); rows [Tq, 4] float32 and
-        tiles [1, 1 + 2 Tq/128] int32 from attn_tables. Query head h uses key/value head
+        tiles [1, 2 Tq/128] int32 from attn_tables. Query head h uses key/value head
         h // (NQ / NKV). Returns [NQ, Tq, d] bf16: the attention over the state's keys and each
         row's own question's keys."""
         NQ, D, TQ = qt.shape
@@ -123,8 +123,8 @@ def _build_kernel(ncores: int = 1) -> Any:
         # shift[:, j] = -512 j: a row's key range relative to key tile j.
         shift = nl.ndarray((P, NK), dtype=nl.float32, buffer=nl.sbuf)
         nisa.iota(dst=shift, pattern=[[-KT, NK]], offset=0, channel_multiplier=0)
-        tab = nl.ndarray((1, 1 + 2 * NT), dtype=nl.int32, buffer=nl.sbuf)
-        nisa.dma_copy(dst=tab, src=tiles[0:1, 0 : 1 + 2 * NT])
+        tab = nl.ndarray((1, 2 * NT), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=tab, src=tiles[0:1, 0 : 2 * NT])
 
         def scalar(i: int) -> Any:
             one = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
@@ -296,7 +296,7 @@ def _build_kernel(ncores: int = 1) -> Any:
                             operand1=pv,
                         )
 
-                nl.fori_loop(scalar(1 + 2 * t), scalar(2 + 2 * t), tile)
+                nl.fori_loop(scalar(2 * t), scalar(2 * t + 1), tile)
                 for x in range(hg):
                     rl = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
                     nisa.reciprocal(dst=rl, data=lsum[x])

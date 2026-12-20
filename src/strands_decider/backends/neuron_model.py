@@ -669,12 +669,13 @@ class Rank:
             _kernels()  # wrapped outside the trace (neuron_moe_nki._kernels)
         # The questions' attention (all of the joint pass's) in neuron_attn_nki: attention_cte over
         # the state's keys plus a kernel over each question's own key tiles, on passes of at least
-        # nki_joint_min tokens (STRANDS_NEURON_NKI_JOINT / _MIN). One trn2 device, 26B-A4B, JevBench
-        # 30 questions: +7 % at LNC=1 TP8 (from 2,048 tokens), +10 % at LNC=2 TP4 (from 3,072);
-        # shorter passes are faster with torch's attention. The kernel splits a rank's query heads
-        # over the logical core's physical cores and takes head dims of 128..512 in steps of 128.
+        # nki_joint_min tokens (STRANDS_NEURON_NKI_JOINT / _MIN; on by default for the checkpoints in
+        # neuron.MEASURED). One trn2 device, 26B-A4B, JevBench 30 questions: +7 % at LNC=1 TP8 (from
+        # 2,048 tokens), +10 % at LNC=2 TP4 (from 3,072); shorter passes are faster with torch's
+        # attention. The kernel splits a rank's query heads over the logical core's physical cores
+        # and takes head dims of 128..512 in steps of 128.
         self.nki_joint = (
-            bool(opts.get("nki_joint", True))
+            bool(opts.get("nki_joint", False))
             and self.on_neuron
             and all(
                 s.q_local % _lnc() == 0 and s.head_dim % 128 == 0 and s.head_dim <= 512

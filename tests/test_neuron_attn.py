@@ -50,9 +50,9 @@ def test_tables_are_the_packed_masks(joint: bool) -> None:
         want[:, sb:] = (qid[:, None] == qid[None, :]) & (qid[None, :] >= 0)
     np.testing.assert_array_equal(_allowed(rows[:n], t), want)
     # Each 128-row tile's question key tiles cover exactly its rows' question keys.
-    assert tiles[0, 0] == -(-len(state) // KT)
+    assert tiles.shape == (1, 2 * (rows.shape[0] // P))
     for i in range(rows.shape[0] // P):
-        lo, hi = tiles[0, 1 + 2 * i], tiles[0, 2 + 2 * i]
+        lo, hi = tiles[0, 2 * i], tiles[0, 2 * i + 1]
         r = rows[i * P : (i + 1) * P]
         q = r[r[:, 3] > r[:, 2]]
         if not len(q):

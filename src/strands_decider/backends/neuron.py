@@ -55,6 +55,26 @@ _DEFAULT_TP = 16
 CC_FLAGS = "--tensorizer-options='--enable-ccop-compute-overlap --cc-pipeline-tiling-factor=2'"
 
 
+# Defaults that are on only for the checkpoints they were measured on, by the base model their
+# decision_config.json names (provenance.base_model): each was A/B'd on these on trn2 and kept
+# where it measured neutral or better with conformance passing (docs/inference.md). Any other
+# checkpoint gets the old behaviour unless its variable turns the feature on.
+MEASURED: dict[str, tuple[str, ...]] = {
+    "nki_joint": ("google/gemma-4-26B-A4B-it",),
+}
+
+
+def measured_default(path: str, feature: str) -> bool:
+    """Whether `feature` (a MEASURED key) is on by default for the checkpoint at `path`."""
+    from ..core import DecisionConfig
+
+    try:
+        base = DecisionConfig.load(path).provenance.base_model
+    except (OSError, ValueError):
+        return False
+    return base in MEASURED.get(feature, ())
+
+
 def _bucket(n: int, ladder: Sequence[int]) -> int:
     for b in ladder:
         if n <= b:
@@ -282,6 +302,8 @@ class NeuronBackend:
         self.opts = {
             "compile": compile,
             "max_positions": self.state_buckets[-1] + self.question_buckets[-1],
+            # NKI joint attention: on by default for the checkpoints it was measured on.
+            "nki_joint": measured_default(path, "nki_joint"),
             **(opts or {}),
         }
         self.joint_max = int((opts or {}).get("joint_max", 4096))
