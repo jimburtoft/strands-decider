@@ -260,3 +260,118 @@ def test_k1_and_long_requests_do_not_queue() -> None:
     assert not b2._packable([1] * 60, [[1] * 10])
     assert b2._packable([1] * 40, [[1] * 10])
     assert not b2._packable([1] * 5000, [[1]])
+
+
+def test_a_queued_request_gives_up_at_its_deadline() -> None:
+    """A request that no packed pass takes before its deadline (the engine's --queue-timeout)
+    leaves the queue with EngineBusy (503), and the one already in a pass still gets its rows."""
+    from strands_decider.refusals import EngineBusy
+
+    b = _FakeBackend(k=1 + 1, tokens=64, pass_s=0.5)
+    first: dict = {}
+    t = threading.Thread(target=lambda: first.setdefault("rows", b.forward([1] * 40, [[2] * 10])))
+    t.start()
+    time.sleep(0.1)  # the first request's pass is running
+    t0 = time.monotonic()
+    with pytest.raises(EngineBusy):
+        b.forward([3] * 40, [[4] * 10], deadline=time.monotonic() + 0.1)
+    assert time.monotonic() - t0 < 0.4 and not b._queue
+    t.join()
+    np.testing.assert_array_equal(first["rows"], _want([1] * 40, [[2] * 10]))
+    b._closed = True
+
+
+def test_the_device_lock_is_waited_for_until_the_deadline() -> None:
+    """A request that runs alone (over the packing budget) waits for the device lock until its
+    deadline, then EngineBusy."""
+    from strands_decider.refusals import EngineBusy
+
+    b = _FakeBackend(k=4, tokens=64)
+    b.joint_max, b.question_buckets, b.row_buckets, b.token_buckets = 4096, (4096,), (8,), (8192,)
+    b.state_buckets = (8192,)
+    b._pack = lambda state, qs: {"ids": np.zeros(1)}
+    b._lock.acquire()  # another pass holds the device
+    try:
+        with pytest.raises(EngineBusy):
+            b.forward([1] * 100, [[2] * 10], deadline=time.monotonic() + 0.05)
+    finally:
+        b._lock.release()
+    b._closed = True
+
+
+def test_close_fails_queued_and_new_requests() -> None:
+    """After close(), requests still queued and new ones fail at once instead of waiting for a
+    packer thread that has exited."""
+    b = _FakeBackend(k=4, pass_s=0.3)
+    errors: dict = {}
+
+    def call(i):
+        try:
+            b.forward([i + 1] * 20, [[i + 2] * 4])
+        except RuntimeError as e:
+            errors[i] = str(e)
+
+    th = [threading.Thread(target=call, args=(i,)) for i in range(6)]
+    for t in th:
+        t.start()
+        time.sleep(0.02)
+    time.sleep(0.05)
+    b.close()
+    for t in th:
+        t.join(timeout=5)
+        assert not t.is_alive()
+    assert errors and all("closed" in e for e in errors.values())
+    t0 = time.monotonic()
+    with pytest.raises(RuntimeError, match="closed"):
+        b.forward([1] * 20, [[2] * 4])
+    with pytest.raises(RuntimeError, match="closed"):
+        b.forward([1] * 5000, [[2]])  # the unpacked path too
+    assert time.monotonic() - t0 < 0.5
+
+
+def test_pack_many_needs_a_state_token_per_request() -> None:
+    """A request with an empty state would get no state keys of its own (and request 0's in the
+    tables): pack_many refuses it, and such a request is never queued for packing."""
+    with pytest.raises(ValueError, match="state token"):
+        pack_many([([1, 2], [[3]]), ([], [[4]])], pad_id=0)
+    with pytest.raises(ValueError, match="state token"):
+        pack_many([([1, 2], [])], pad_id=0)
+    assert not _FakeBackend(k=4)._packable([], [[1]])
+
+
+def test_the_engine_passes_its_queue_timeout_as_the_deadline(tmp_path) -> None:
+    """DecisionEngine gives a backend that takes a deadline (the Neuron backend) its request's
+    --queue-timeout, so a request waiting behind the device gets 503 (EngineBusy) in time."""
+    pytest.importorskip("transformers")
+    from decision_support import model_checkpoint
+
+    from strands_decider.core import DecisionConfig, Request, load_readout, load_tokenizer
+    from strands_decider.decision import DecisionEngine
+    from strands_decider.refusals import EngineBusy
+
+    path = model_checkpoint(tmp_path / "ckpt")
+    seen: dict = {}
+
+    class _Slow:
+        takes_deadline, takes_images, applies_readout = True, False, False
+
+        def forward(self, state, questions, images=(), deadline=None):
+            seen["left"] = deadline - time.monotonic()
+            raise EngineBusy("busy")
+
+        def describe(self):
+            return {"backend": "x", "device": "x", "dtype": "x"}
+
+    engine = DecisionEngine(
+        _Slow(),
+        load_tokenizer(str(path)),
+        DecisionConfig.load(str(path)),
+        load_readout(str(path)),
+        model_name="x",
+        queue_timeout=7.0,
+    )
+    from decision_support import request
+
+    with pytest.raises(EngineBusy):
+        engine.evaluate(Request.model_validate(request()))
+    assert 6.0 < seen["left"] <= 7.0

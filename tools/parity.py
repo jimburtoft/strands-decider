@@ -226,7 +226,11 @@ def typed(args: argparse.Namespace) -> dict:
     ref_scores = [
         sw.score_one({"probabilities": refpred[k]}, g)[:4] for k, g in golds.items() if k in refpred
     ]
-    engine = load_decision_engine(args.checkpoint, device=args.device, dtype=args.dtype)
+    # A measurement waits for the device as long as it takes: with --workers and STRANDS_NEURON_WARM=none
+    # a first-time compile holds the device for minutes, past the server's 60 s --queue-timeout.
+    engine = load_decision_engine(
+        args.checkpoint, device=args.device, dtype=args.dtype, queue_timeout=7200.0
+    )
     accs, briers, confs, kls, lat, toks = [], [], [], [], [], []
     ours, ref, preds = {}, {}, []
     rows_ = list(ds.itertuples(index=False))
