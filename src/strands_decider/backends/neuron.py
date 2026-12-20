@@ -14,6 +14,7 @@ import shutil
 import tempfile
 import threading
 import time
+import warnings
 from collections.abc import Sequence
 from typing import Any
 
@@ -60,6 +61,7 @@ CC_FLAGS = "--tensorizer-options='--enable-ccop-compute-overlap --cc-pipeline-ti
 MEASURED: dict[str, tuple[str, ...]] = {
     "nki_joint": ("google/gemma-4-26B-A4B-it", "google/gemma-4-31B-it"),
     "packing": ("google/gemma-4-26B-A4B-it", "google/gemma-4-31B-it"),
+    "vision": ("google/gemma-4-26B-A4B-it",),
 }
 CLOSED = "the Neuron backend is closed"
 
@@ -442,17 +444,30 @@ class NeuronBackend:
         self._w64 = round_to_bf16(load_readout(path)).astype(np.float64).T.copy()
         _limit_host_blas(int((opts or {}).get("host_blas_threads", 1)))
         self.applies_readout = bool((opts or {}).get("applies_readout", True))
-        # Images (STRANDS_NEURON_VISION, on by default): Gemma 4's image processor on the host,
-        # the vision tower on every rank.
+        # Images (STRANDS_NEURON_VISION; on by default for the checkpoints in MEASURED): Gemma 4's
+        # image processor on the host, the vision tower on every rank. Both sides follow one
+        # decision made here (neuron_vision.vision_problem: the checkpoint takes images, has the
+        # tower's weights, and the tower splits over tp ranks); otherwise image requests get 422
+        # (NO_VISION) and a warning says why, rather than a load or request failure.
         self.image_processor: Any = None
-        if (opts or {}).get("vision", True) and getattr(
-            transformers.AutoConfig.from_pretrained(path), "vision_config", None
-        ):
-            from .images import load_image_processor
+        self.vision_problem: str | None = "off (STRANDS_NEURON_VISION=0)"
+        if (opts or {}).get("vision", measured_default(path, "vision")):
+            from .neuron_vision import vision_problem
 
-            self.image_processor = load_image_processor(
-                path, lambda: transformers.Gemma4ImageProcessorPil.from_pretrained(path)
-            )
+            self.vision_problem = vision_problem(path, tp)
+            if self.vision_problem is None:
+                from .images import load_image_processor
+
+                self.image_processor = load_image_processor(
+                    path, lambda: transformers.Gemma4ImageProcessorPil.from_pretrained(path)
+                )
+                if self.image_processor is None:
+                    self.vision_problem = "its image processor didn't load"
+            else:
+                warnings.warn(
+                    f"--device neuron: images are refused for this checkpoint: {self.vision_problem}",
+                    stacklevel=2,
+                )
         self.opts["vision"] = self.image_processor is not None
         ctx = mp.get_context("spawn")
         # One pipe per rank: a message is pickled once and written to every rank's pipe.
@@ -527,6 +542,7 @@ class NeuronBackend:
             "compiled": self.compiled,
             "state_buckets": list(self.state_buckets),
             "question_buckets": list(self.question_buckets),
+            "vision": self.vision_problem or "on",
             "packing": {
                 "max_requests_per_pass": self.max_requests_per_pass,
                 "max_tokens": self.pack_max_tokens,

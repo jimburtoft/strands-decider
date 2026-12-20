@@ -825,11 +825,9 @@ class Rank:
         # and MLP columns; every rank splices the soft tokens into its own token slice.
         self.vision: dict[str, Any] | None = None
         vc = getattr(config, "vision_config", None)
-        if (
-            opts.get("vision")
-            and vc is not None
-            and sh.has_full("model.vision_tower.patch_embedder.input_proj.weight")
-        ):
+        # The host decided (neuron_vision.vision_problem) that the tower loads and splits over
+        # the ranks: opts["vision"] is that decision.
+        if opts.get("vision") and vc is not None:
             from .neuron_vision import VisionTables, load_vision
 
             self.vision = load_vision(sh.get_full, vc, bf16, dev, world, rank)
