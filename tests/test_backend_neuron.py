@@ -204,6 +204,7 @@ def neuron(ckpt, devices):
             "applies_readout": False,
             "nki_joint": dtype == "bfloat16",
             "nki_joint_min": NKI_MIN,
+            "vision": True,
             **opts,
         }
 
@@ -458,6 +459,26 @@ def test_images_are_refused_without_the_vision_tower(ckpt, neuron, engines):
     assert rendered.images
     with pytest.raises(ValueError, match=NO_VISION):
         backend.forward(list(rendered.state_ids), [[5]], rendered.images)
+
+
+def test_the_engine_refuses_images_without_the_vision_tower(ckpt, devices):
+    """Through load_decision_engine with STRANDS_NEURON_VISION=0: an image request is refused
+    (RequestRefused, the server's 422) with NO_VISION, before it reaches the device."""
+    from strands_decider.refusals import RequestRefused
+
+    def make():
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setenv("STRANDS_NEURON_TP", "1")
+            mp.setenv("STRANDS_NEURON_CORES", str(FIRST_CORE))
+            mp.setenv("STRANDS_NEURON_WARM", "none")
+            mp.setenv("STRANDS_NEURON_VISION", "0")
+            engine = load_decision_engine(str(ckpt), device="neuron")
+        return engine, engine.backend.close
+
+    engine = devices.get(("engine-no-vision", str(ckpt)), make)
+    assert engine.image_problem == NO_VISION
+    with pytest.raises(RequestRefused, match=NO_VISION):
+        engine.evaluate(Request.model_validate(request(IMAGES)))
 
 
 def test_images_agree_with_the_cpu(ckpt, cpu, neuron):
