@@ -264,7 +264,15 @@ def neuron(ckpt, devices):
         env = {"NEURON_RT_VISIBLE_CORES": cores}
         if dtype == "float32":
             env["NEURON_CC_FLAGS"] = "--auto-cast=none"  # no float32 matmul in bf16
-        settings = {"env": env, "dtype": dtype, "applies_readout": False, **opts}
+        # The tiny checkpoints' base model is none of the measured ones (neuron.MEASURED), so the
+        # features those turn on by default are set here, as the measured checkpoints get them.
+        settings = {
+            "env": env,
+            "dtype": dtype,
+            "applies_readout": False,
+            "nki_joint": True,
+            **opts,
+        }
 
         def make():
             b = NeuronBackend(str(ckpt), tp=tp, max_length=2048, opts=settings)
