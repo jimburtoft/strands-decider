@@ -131,7 +131,7 @@ def run(mod, case: str, d: int, ql: int, kvl: int) -> bool:
     ok = bool(np.isfinite(got).all() and worst < 3e-2 and cos > 0.9999)
     print(
         f"{case:10s} d {d} heads {ql}/{kvl} T {t} S {s} q {len(qlens)} question tiles"
-        f" {[int(tiles[0, 2 + 2 * i] - tiles[0, 1 + 2 * i]) for i in range(tq // 128)]}"
+        f" {[int(tiles[0, 2 * i + 1] - tiles[0, 2 * i]) for i in range(tq // 128)]}"
         f" max|err| {worst:.2e} cos {cos:.6f} {'ok' if ok else 'FAIL'} ({time.time() - t0:.1f} s)",
         flush=True,
     )

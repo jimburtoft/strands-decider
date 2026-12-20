@@ -215,3 +215,27 @@ def test_host_blas_without_threadpoolctl_says_so_once(monkeypatch, caplog) -> No
         neuron._HostBlas(0)
     assert len([r for r in caplog.records if "threadpoolctl" in r.getMessage()]) == 1
     assert np.array_equal(first.matmul(np.eye(2), np.ones((2, 2))), np.ones((2, 2)))
+
+
+@pytest.mark.parametrize(
+    ("base", "on"),
+    [
+        ("google/gemma-4-26B-A4B-it", True),
+        ("google/gemma-4-E2B-it", False),
+        ("google/gemma-4-12B-it", False),
+    ],
+)
+def test_measured_defaults_follow_the_base_model(tmp_path, base, on) -> None:
+    """The defaults scoped to measured checkpoints (neuron.MEASURED) are on for the base models
+    they were measured on and off for the others; a directory without a decision_config.json
+    gets them off."""
+    import json
+
+    from core_support import decision_config_fixture
+
+    config = decision_config_fixture()
+    config["provenance"] = {**config["provenance"], "base_model": base}
+    (tmp_path / "decision_config.json").write_text(json.dumps(config))
+    for feature in neuron.MEASURED:
+        assert neuron.measured_default(str(tmp_path), feature) is on, feature
+    assert not neuron.measured_default(str(tmp_path / "missing"), "nki_joint")
