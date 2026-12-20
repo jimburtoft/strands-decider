@@ -182,6 +182,7 @@ def test_host_blas_limit_caps_the_pool() -> None:
     ("base", "on"),
     [
         ("google/gemma-4-26B-A4B-it", True),
+        ("google/gemma-4-31B-it", True),
         ("google/gemma-4-E2B-it", False),
         ("google/gemma-4-12B-it", False),
     ],
@@ -197,6 +198,7 @@ def test_measured_defaults_follow_the_base_model(tmp_path, base, on) -> None:
     config = decision_config_fixture()
     config["provenance"] = {**config["provenance"], "base_model": base}
     (tmp_path / "decision_config.json").write_text(json.dumps(config))
-    for feature in neuron.MEASURED:
-        assert neuron.measured_default(str(tmp_path), feature) is on, feature
+    for feature, bases in neuron.MEASURED.items():
+        assert neuron.measured_default(str(tmp_path), feature) is (base in bases), feature
+    assert neuron.measured_default(str(tmp_path), "nki_joint") is on
     assert not neuron.measured_default(str(tmp_path / "missing"), "nki_joint")

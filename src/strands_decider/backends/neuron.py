@@ -57,7 +57,7 @@ CC_FLAGS = "--tensorizer-options='--enable-ccop-compute-overlap --cc-pipeline-ti
 # where it measured neutral or better with conformance passing (docs/inference.md). Any other
 # checkpoint gets the old behaviour unless its variable turns the feature on.
 MEASURED: dict[str, tuple[str, ...]] = {
-    "nki_joint": ("google/gemma-4-26B-A4B-it",),
+    "nki_joint": ("google/gemma-4-26B-A4B-it", "google/gemma-4-31B-it"),
 }
 
 
