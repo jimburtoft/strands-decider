@@ -493,6 +493,18 @@ class NeuronBackend:
         self._w64 = round_to_bf16(load_readout(path)).astype(np.float64).T.copy()
         self._blas = _HostBlas(int((opts or {}).get("host_blas_threads", 1)))
         self.applies_readout = bool((opts or {}).get("applies_readout", True))
+        # Images (STRANDS_NEURON_VISION, on by default): Gemma 4's image processor on the host,
+        # the vision tower on every rank.
+        self.image_processor: Any = None
+        if (opts or {}).get("vision", True) and getattr(
+            transformers.AutoConfig.from_pretrained(path), "vision_config", None
+        ):
+            from .images import load_image_processor
+
+            self.image_processor = load_image_processor(
+                path, lambda: transformers.Gemma4ImageProcessorPil.from_pretrained(path)
+            )
+        self.opts["vision"] = self.image_processor is not None
         ctx = mp.get_context("spawn")
         # One pipe per rank: a message is pickled once and written to every rank's pipe.
         ends = [ctx.Pipe(duplex=True) for _ in range(tp)]
@@ -551,11 +563,11 @@ class NeuronBackend:
 
     @property
     def takes_images(self) -> bool:
-        return False
+        return self.image_processor is not None
 
     @property
-    def image_problem(self) -> str:
-        return NO_VISION
+    def image_problem(self) -> str | None:
+        return None if self.takes_images else NO_VISION
 
     def describe(self) -> dict[str, Any]:
         return {
@@ -797,25 +809,38 @@ class NeuronBackend:
         the final-norm hidden state at each question's last token, float32, [questions, hidden].
         `deadline` (time.monotonic()): the latest a request may still be waiting for the device
         or a packed pass; past it, EngineBusy (the engine's 503)."""
-        if images:
+        if images and not self.takes_images:
             raise ValueError(NO_VISION)
-        if self.max_requests_per_pass > 1 and self._packable(state, questions):
+        if not images and self.max_requests_per_pass > 1 and self._packable(state, questions):
             # Shares a pass with the requests queued with it (the packer thread).
             hidden = self._forward_queued(state, questions, deadline)
             return self.readout(hidden) if self.applies_readout else hidden
-        return self._forward_alone(state, questions, deadline=deadline)
+        return self._forward_alone(state, questions, images, deadline=deadline)
 
     def _forward_alone(
-        self, state: list[int], questions: list[list[int]], deadline: float | None = None
+        self,
+        state: list[int],
+        questions: list[list[int]],
+        images: Sequence[RenderedImage] = (),
+        deadline: float | None = None,
     ) -> np.ndarray:
         """`forward` in this thread's own passes (not packed with other requests)."""
+        t_img = time.time()
+        pixels = self._image_inputs(images) if images else None
+        t_img = time.time() - t_img
         with self._device(deadline):
-            hidden, timings = self._passes_alone(state, questions)
+            hidden, timings = self._passes_alone(state, questions, images, pixels)
+        if images:
+            timings["image_inputs_s"] = t_img
         self._set_timings(timings)
         return self.readout(hidden) if self.applies_readout else hidden
 
     def _passes_alone(
-        self, state: list[int], questions: list[list[int]]
+        self,
+        state: list[int],
+        questions: list[list[int]],
+        images: Sequence[RenderedImage] = (),
+        pixels: dict[str, Any] | None = None,
     ) -> tuple[np.ndarray, dict[str, float]]:
         """The request's own passes (the device held): its hidden rows, float32, and timings."""
         rows: list[np.ndarray] = []
@@ -825,11 +850,47 @@ class NeuronBackend:
             room = min(room, self.token_buckets[-1] - len(state))
         for run in passes(questions, room, self.row_buckets[-1]):
             batch = self._pack(state, [questions[i] for i in run])
+            if pixels is not None:
+                batch["images"] = self._image_batch(pixels, images, len(batch["ids"]))
             out, t = self._run(batch)
             rows.extend(out[: len(run)])
             for k, v in t.items():
                 timings[k] = timings.get(k, 0.0) + v
         return np.stack(rows).astype(np.float32), timings
+
+    def _image_inputs(self, images: Sequence[RenderedImage]) -> dict[str, Any]:
+        """The vision tower's inputs: each image's pixels (`image_pixels`) through Gemma 4's image
+        processor with its own resize off, as the transformers backend gives them. Each image is
+        patchified and padded to the processor's fixed patch count on its own."""
+        from .images import image_pixels
+
+        px, pos = [], []
+        for im in images:
+            out = self.image_processor(
+                images=[image_pixels(im)], do_resize=False, return_tensors="np"
+            )
+            px.append(np.ascontiguousarray(out["pixel_values"][0], dtype=np.float32))
+            pos.append(np.ascontiguousarray(out["image_position_ids"][0], dtype=np.int64))
+        return {"pixels": px, "positions": pos}
+
+    @staticmethod
+    def _image_batch(
+        pixels: dict[str, Any], images: Sequence[RenderedImage], tokens: int
+    ) -> dict[str, Any]:
+        """A pass's image fields: the pixels and positions, each image's soft-token count, and
+        `where` [tokens] int32, each packed token's soft-token row (-1: text). The state comes
+        first in both packings, so an image's placeholders are packed tokens start..end."""
+        where = np.full(tokens, -1, dtype=np.int32)
+        row = 0
+        for im in images:
+            where[im.start : im.end] = np.arange(row, row + im.tokens, dtype=np.int32)
+            row += im.tokens
+        return {
+            **pixels,
+            "soft": [im.tokens for im in images],
+            "where": where,
+            "where_n": row,
+        }
 
     def readout(self, hidden: np.ndarray) -> np.ndarray:
         """Each row's probabilities over all 255 codes: the core's readout_logits arithmetic
@@ -1020,6 +1081,8 @@ def load_backend(
     if v := os.environ.get("STRANDS_NEURON_MOE_ROUTED"):
         opts["moe_routed_min"] = int(v)
     # STRANDS_NEURON_PORT (the old process-group port) is ignored: the ranks meet through a file.
+    if v := os.environ.get("STRANDS_NEURON_VISION"):
+        opts["vision"] = v == "1"
     if os.environ.get("STRANDS_NEURON_BUCKETS", "default") == "fine":
         opts["fine_buckets"] = True
     # Cross-request packing, on by default for the checkpoints it was measured on (MEASURED): up
