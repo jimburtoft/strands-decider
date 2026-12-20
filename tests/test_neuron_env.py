@@ -176,3 +176,27 @@ def test_host_blas_limit_caps_the_pool() -> None:
         for p in before:
             if p["user_api"] == "blas":
                 threadpoolctl.threadpool_limits(limits=p["num_threads"], user_api="blas")
+
+
+@pytest.mark.parametrize(
+    ("base", "on"),
+    [
+        ("google/gemma-4-26B-A4B-it", True),
+        ("google/gemma-4-E2B-it", False),
+        ("google/gemma-4-12B-it", False),
+    ],
+)
+def test_measured_defaults_follow_the_base_model(tmp_path, base, on) -> None:
+    """The defaults scoped to measured checkpoints (neuron.MEASURED) are on for the base models
+    they were measured on and off for the others; a directory without a decision_config.json
+    gets them off."""
+    import json
+
+    from core_support import decision_config_fixture
+
+    config = decision_config_fixture()
+    config["provenance"] = {**config["provenance"], "base_model": base}
+    (tmp_path / "decision_config.json").write_text(json.dumps(config))
+    for feature in neuron.MEASURED:
+        assert neuron.measured_default(str(tmp_path), feature) is on, feature
+    assert not neuron.measured_default(str(tmp_path / "missing"), "nki_joint")
