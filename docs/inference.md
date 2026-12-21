@@ -134,6 +134,8 @@ same bounds.
 | `StrandsAgents/strands-decider-E2B-gemma4-v2-2611` | 8 | 13.1 ms (about 1K tokens, five questions) | 29 ms / 407 ms | Golden vectors up to 32K tokens: 1,227 questions, top-1 0.998, mean \|dp\| 0.003. Typed Decisions against a float32 CPU run (no published predictions): 2,000 decisions, top-1 0.995, mean \|dp\| 0.004, accuracy 0.693 (CPU 0.693). JevBench: 203 of 231 (87.9; published 87.4). |
 | `StrandsAgents/strands-decider-E4B-gemma4-v2-2611` | 8 | 22.1 ms (about 1K tokens, five questions) | 67 ms / 920 ms | Golden vectors up to 32K tokens: 1,227 questions, top-1 0.998, mean \|dp\| 0.002. Typed Decisions against a float32 CPU run (no published predictions): 2,000 decisions, top-1 0.997, mean \|dp\| 0.003, accuracy 0.742 (CPU 0.743). JevBench: 204 of 231 (88.3; published 88.3). |
 | `StrandsAgents/strands-decider-26B-A4B-gemma4-v2-2611` | 64 | 33.4 ms (about 1K tokens, five questions) | 114 ms / 1.17 s | Golden vectors up to 32K tokens: 1,227 questions, top-1 0.991, mean \|dp\| 0.009. Typed Decisions against a float32 CPU run of the transformers backend (the checkpoint publishes no predictions): 2,000 decisions, top-1 0.986, mean \|dp\| 0.012, accuracy 0.754 (CPU run 0.757). JevBench: 214 of 231 (92.6; published 92.6). |
+| `StrandsAgents/strands-decider-12B-gemma4-v2-2611` | 16 | 40.6 ms (about 1K tokens, five questions) | 135 ms / 1.6 s | Golden vectors up to 32K tokens: 1,227 questions, top-1 0.992, mean \|dp\| 0.004. Typed Decisions against a float32 CPU run of the transformers backend (the checkpoint publishes no predictions): 2,000 decisions, top-1 0.991, mean \|dp\| 0.007, accuracy 0.740 (CPU run 0.739). JevBench: 212 of 231 (91.8; published 92.2). |
+| `StrandsAgents/strands-decider-31B-gemma4-v2-2611` | 16 | 69.7 ms (about 1K tokens, five questions) | 289 ms / 3.3 s | Golden vectors up to 32K tokens: 1,227 questions, top-1 0.998, mean \|dp\| 0.003. Typed Decisions against the published predictions: 2,000 decisions, top-1 0.994, mean \|dp\| 0.005, accuracy 0.763 (published 0.761). JevBench: 215 of 231 (93.1; published 93.1). |
 
 **Several copies per instance.** For throughput rather than single-request
 latency, run several servers on one instance, each on its own NeuronCores
@@ -177,6 +179,17 @@ later servers reuse them from the compile cache (keep `NKI_ENABLE_TRACE_CACHE` a
 `1`). For many-question traffic, 8 x 8 with routed experts and fine buckets keeps the median
 30-question request near 200 ms; 16 x 4 serves the most requests per instance, at about 320 ms.
 `STRANDS_NEURON_BUCKETS=fine` adds about 11 compiled graphs for this traffic.
+The 12B and the 31B serve more requests per instance as smaller copies than
+their checked layout. Measured on a `trn2.48xlarge` with the 231 JevBench
+requests, one in flight per copy, with Neuron SDK 2.34.0:
+
+| Checkpoint | Copies x NeuronCores | Options | One question: requests per second, p50 / p95 | 30 questions about one state: requests per second, p50 / p95 |
+| --- | --- | --- | --- | --- |
+| 12B | 32 x 2 | `STRANDS_NEURON_BUCKETS=fine`, `STRANDS_NEURON_MLP_KERNEL=1` | 248, 58 / 443 ms | 37, 634 / 2097 ms |
+| 31B | 16 x 4 | `STRANDS_NEURON_MLP_KERNEL=1` | 89, 100 / 584 ms | 13, 846 / 2731 ms |
+
+The 31B runs out of device memory at 4 NeuronCores per copy with
+`STRANDS_NEURON_BUCKETS=fine`, so it keeps the default buckets.
 
 **Environment variables.**
 
