@@ -58,7 +58,7 @@ def layout(case: str, rng: np.random.Generator) -> tuple[int, int, list[int], in
     raise ValueError(case)
 
 
-def run(mod, case: str, d: int, ql: int, kvl: int) -> bool:
+def run(mod, case: str, d: int, ql: int, kvl: int, tile_multiple: int = 1) -> bool:
     import nki
 
     rng = np.random.default_rng(zlib.crc32(f"{case}{d}".encode()))
@@ -70,7 +70,7 @@ def run(mod, case: str, d: int, ql: int, kvl: int) -> bool:
         spans.append((off - row_lo, off + n - row_lo, off))
         off += n
     assert off <= t, (case, off, t)
-    rows, tiles = mod.attn_tables(t - row_lo, s, spans)
+    rows, tiles = mod.attn_tables(t - row_lo, s, spans, tile_multiple=tile_multiple)
     bf = mod._bf16  # noqa: SLF001
     q = bf(rng.standard_normal((t, ql, d)).astype(np.float32))
     k = bf(rng.standard_normal((t, kvl, d)).astype(np.float32) * (2.0 / np.sqrt(d)))
@@ -130,7 +130,7 @@ def run(mod, case: str, d: int, ql: int, kvl: int) -> bool:
     cos = float((got * want).sum() / (np.linalg.norm(got) * np.linalg.norm(want) + 1e-30))
     ok = bool(np.isfinite(got).all() and worst < 3e-2 and cos > 0.9999)
     print(
-        f"{case:10s} d {d} heads {ql}/{kvl} T {t} S {s} q {len(qlens)} question tiles"
+        f"{case:10s} d {d} heads {ql}/{kvl} tiles x{tile_multiple} T {t} S {s} q {len(qlens)} question tiles"
         f" {[int(tiles[0, 2 * i + 1] - tiles[0, 2 * i]) for i in range(tq // 128)]}"
         f" max|err| {worst:.2e} cos {cos:.6f} {'ok' if ok else 'FAIL'} ({time.time() - t0:.1f} s)",
         flush=True,
@@ -149,4 +149,8 @@ if __name__ == "__main__":
         # sliding layers: d 256, 2 query heads per kv head; full layers: d 512, every query head on one kv head
         ok.append(run(mod, c, 256, 2 * ncores, ncores))
         ok.append(run(mod, c, 512, 2 * ncores, 1))
+        # one query head per rank (the 12B at TP16, E2B / E4B at TP8): at LNC=2 the query tiles,
+        # not the heads, split over the physical cores
+        ok.append(run(mod, c, 256, 1, 1, tile_multiple=ncores))
+        ok.append(run(mod, c, 512, 1, 1, tile_multiple=ncores))
     sys.exit(0 if all(ok) else 1)
