@@ -1,8 +1,8 @@
 """The Neuron backend's vision path on the host, in float32, against the transformers backend:
-tiny random checkpoints (tests/decision_support.py) -- the 26B-A4B's and 31B's tower, and the same
-with E2B's and E4B's tower settings (clipped linears, heads that don't divide the ranks) -- one
-rank (neuron_model.Rank on the CPU), joint and split packing, one and two images in the state; and
-a tower split over ranks it doesn't divide.
+tiny random checkpoints (tests/decision_support.py) of each design -- the 26B-A4B's and 31B's
+tower (bidirectional image blocks), E2B's and E4B's (clipped linears, per-layer inputs, KV-shared
+layers) and the 12B's encoder-free embedder -- one rank (neuron_model.Rank on the CPU), joint and
+split packing, one and two images in the state; and a tower split over ranks it doesn't divide.
 No NeuronCore."""
 
 from __future__ import annotations
@@ -15,7 +15,9 @@ pytest.importorskip("transformers")
 pytest.importorskip("safetensors")
 
 from decision_support import (  # noqa: E402
+    GEMMA4,
     GEMMA4_VISION,
+    UNIFIED,
     image_b64,
     model_checkpoint,
     request,
@@ -61,10 +63,9 @@ def _neuron_rows(path, rendered, joint: bool) -> np.ndarray:
         b = pack(
             state, questions, pad_id=0, state_buckets=(len(state) + 7,), question_buckets=(512,)
         )
-    import transformers
+    from strands_decider.backends.neuron import _image_processor
 
-    proc = transformers.Gemma4ImageProcessorPil.from_pretrained(str(path))
-    shim = type("S", (), {"image_processor": proc})()
+    shim = type("S", (), {"image_processor": _image_processor(str(path))})()
     pixels = NeuronBackend._image_inputs(shim, rendered.images)  # type: ignore[arg-type]
     b["images"] = NeuronBackend._image_batch(pixels, rendered.images, len(b["ids"]))
     with torch.no_grad():
@@ -100,21 +101,17 @@ def _clip(path, bound: float = 0.5) -> None:
     save_file(w, str(path / "model.safetensors"), metadata={"format": "pt"})
 
 
-CLIPPED_TOWER = "clipped"
-
-
 def _ckpt(tmp_path, kind: str):
-    """The 26B-A4B's / 31B's tower (GEMMA4_VISION), or the same decoder with E2B's and E4B's
-    tower settings (CLIPPED_TOWER: clipped linears with bounds that bind, 6 heads)."""
-    clipped = kind == CLIPPED_TOWER
-    path = model_checkpoint(tmp_path / "ckpt", GEMMA4_VISION, vision=CLIPPED if clipped else None)
-    if clipped:
+    """The 26B-A4B's / 31B's tower (GEMMA4_VISION), E2B's (GEMMA4: clipped, per-layer inputs,
+    KV-shared layers), or the 12B's encoder-free embedder (UNIFIED)."""
+    path = model_checkpoint(tmp_path / "ckpt", kind, vision=CLIPPED if kind == GEMMA4 else None)
+    if kind == GEMMA4:
         _clip(path)
     _index(path)
     return path
 
 
-@pytest.mark.parametrize("kind", [GEMMA4_VISION, CLIPPED_TOWER])
+@pytest.mark.parametrize("kind", [GEMMA4_VISION, GEMMA4, UNIFIED])
 @pytest.mark.parametrize("n_images", [1, 2])
 @pytest.mark.parametrize("joint", [True, False])
 def test_image_rows_match_the_transformers_backend(
@@ -209,7 +206,7 @@ def test_a_tower_that_does_not_divide_splits_over_groups(tmp_path, world: int) -
     from strands_decider.backends import neuron_vision as nv
     from strands_decider.backends.neuron_model import Shards
 
-    path = _ckpt(tmp_path, CLIPPED_TOWER)
+    path = _ckpt(tmp_path, GEMMA4)
     vc = transformers.AutoConfig.from_pretrained(str(path)).vision_config
     sh = Shards(str(path))
     one = nv.load_vision(sh.get_full, vc, torch.float32, "cpu")
@@ -289,7 +286,7 @@ def test_vision_problem_allows_any_number_of_ranks(tmp_path) -> None:
 def test_vision_problem_checks_inputs_and_weights(tmp_path) -> None:
     import json
 
-    from strands_decider.backends.neuron_vision import TOWER_WEIGHT, vision_problem
+    from strands_decider.backends.neuron_vision import TOWER_WEIGHT, UNIFIED_WEIGHT, vision_problem
 
     text_only = _vision_ckpt(tmp_path / "a", inputs=["text"])
     assert "takes no images" in vision_problem(str(text_only), 1)
@@ -301,8 +298,17 @@ def test_vision_problem_checks_inputs_and_weights(tmp_path) -> None:
     assert TOWER_WEIGHT not in index["weight_map"]
     assert "no vision tower" in vision_problem(str(no_weights), 1)
 
-    # Clipped linears (E2B's and E4B's tower) run.
-    assert vision_problem(str(_ckpt(tmp_path / "c", CLIPPED_TOWER)), 8) is None
+    # Clipped linears (E2B, E4B) and the 12B's embedder run; a one-file checkpoint is read too.
+    assert vision_problem(str(_ckpt(tmp_path / "c", GEMMA4)), 8) is None
+    unified = model_checkpoint(tmp_path / "d" / "ckpt", UNIFIED)
+    assert not (unified / "model.safetensors.index.json").exists()
+    assert vision_problem(str(unified), 16) is None
+    from safetensors.torch import load_file, save_file
+
+    w = load_file(str(unified / "model.safetensors"))
+    del w[UNIFIED_WEIGHT]
+    save_file(w, str(unified / "model.safetensors"), metadata={"format": "pt"})
+    assert "no vision tower" in vision_problem(str(unified), 16)
 
 
 @pytest.mark.parametrize(

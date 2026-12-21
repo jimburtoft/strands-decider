@@ -709,6 +709,8 @@ def embed(
     cos_f: Any,
     sin_f: Any,
     ple: tuple[Any, ...] | None = None,
+    img: Any = None,
+    where: Any = None,
     *,
     vocab_lo: int,
     reduce: Any,
@@ -716,6 +718,8 @@ def embed(
     ple_layers: tuple[int, int] = (0, 0),
     ple_dim: int = 0,
     eps: float = 1e-6,
+    world: int = 1,
+    rank: int = 0,
 ) -> tuple[Any, ...]:
     """The scaled token embeddings [T, D] from this rank's vocabulary rows (summed over ranks),
     and each layer type's cos and sin at `positions`. With per-layer inputs (`ple`: the table,
@@ -723,7 +727,10 @@ def embed(
     token ids; whole on every rank), also each non-shared layer's inputs for this rank's tokens
     [T or T / ranks, 256], then each shared layer's at the rows [R, 256]: Gemma4TextModel's
     get_per_layer_inputs and project_per_layer_inputs. Under sequence parallelism the rows'
-    embeddings are all-reduced from this rank's partial sums."""
+    embeddings are all-reduced from this rank's partial sums. With an image's soft tokens (`img`,
+    `where`: splice's), they replace the placeholders' embeddings before the per-layer inputs'
+    projection, as Gemma4TextModel projects the merged embeddings (the placeholders' ids are the
+    pad token's then, as Gemma4Model's llm_input_ids)."""
     import torch
 
     local = ids - vocab_lo
@@ -731,6 +738,8 @@ def embed(
     part = torch.index_select(table, 0, torch.where(ok, local, torch.zeros_like(local)))
     part = part * ok[:, None].to(part.dtype)
     e = reduce(part) * scale
+    if img is not None:
+        e = splice(e, img, where, world=world, rank=rank)
     out = (
         e,
         torch.index_select(cos_s, 0, positions),
@@ -1052,8 +1061,9 @@ class Rank:
             self.ple_proj = proj.to(bf16).contiguous().to(dev)
             self.ple_norm = sh.get("per_layer_projection_norm.weight").to(bf16).to(dev)
         # The vision tower (~0.4 B parameters): each encoder layer split over the ranks by heads
-        # and MLP columns (over fewer groups of ranks when they don't divide: neuron_vision);
-        # every rank splices the soft tokens into its own token slice.
+        # and MLP columns (over fewer groups of ranks when they don't divide: neuron_vision), or
+        # the 12B's encoder-free embedder, whole; every rank splices the soft tokens into its own
+        # token slice.
         self.vision: dict[str, Any] | None = None
         vc = getattr(config, "vision_config", None)
         # The host decided (neuron_vision.vision_problem) that the tower loads and splits over
@@ -1063,7 +1073,8 @@ class Rank:
 
             self.vision = load_vision(sh.get_full, vc, bf16, dev, world, rank)
             self.vision_cfg = vc
-            self.vision_tables = VisionTables(vc, bf16)
+            if self.vision["kind"] == "tower":
+                self.vision_tables = VisionTables(vc, bf16)
 
         # cos and sin tables from transformers' own rotary embedding, as the reference computes
         # them (float32, then bf16), for every position a bucket can hold.
@@ -1102,16 +1113,20 @@ class Rank:
                 ple_layers=(self.first_shared, n_layers - self.first_shared),
                 ple_dim=self.ple_dim,
                 eps=self.eps,
+                world=self.world,
+                rank=self.rank,
             )
         elif kind == "splice":
             f = functools.partial(splice, world=self.world, rank=self.rank)
-        elif kind in ("v_patch", "v_layer", "v_pool"):
-            from .neuron_vision import vision_layer, vision_patch, vision_pool
+        elif kind in ("v_patch", "v_layer", "v_pool", "v_unified"):
+            from .neuron_vision import unified_embed, vision_layer, vision_patch, vision_pool
 
             vc = self.vision_cfg
             assert self.vision is not None
             if kind == "v_patch":
                 f = vision_patch
+            elif kind == "v_unified":
+                f = functools.partial(unified_embed, eps=float(vc.rms_norm_eps))
             elif kind == "v_layer":
                 f = functools.partial(
                     vision_layer,
@@ -1198,7 +1213,17 @@ class Rank:
             a_rows = a_tiles = a_state = state_valid
         timings: dict[str, float] = {}
         n_layers, ns = len(self.layer_types), self.first_shared
+        imgs: dict[str, Any] | None = batch.get("images")  # type: ignore[assignment]
         ple = None
+        img_args: tuple[Any, ...] = ()
+        if self.ple_dim and imgs is not None:
+            # Per-layer inputs see the pad token's id at an image's placeholders (Gemma4Model's
+            # llm_input_ids) and the merged embeddings: the soft tokens go in inside the embed graph.
+            where_np = np.asarray(imgs["where"])
+            ids_np = np.where(where_np >= 0, int(self.text.pad_token_id), batch["ids"])
+            batch = {**batch, "ids": ids_np.astype(batch["ids"].dtype)}
+            ids = torch.from_numpy(batch["ids"]).to(dev)
+            img_args = (self._image_rows(imgs, timings), torch.from_numpy(where_np).to(dev))
         if self.ple_dim:
             ids_local = None
             if self.world > 1:  # this rank's token slice, as the reduce-scatter leaves it
@@ -1218,9 +1243,9 @@ class Rank:
             self.cos_f,
             self.sin_f,
             ple,
+            *img_args,
         )
-        imgs: dict[str, Any] | None = batch.get("images")  # type: ignore[assignment]
-        if imgs is not None:
+        if imgs is not None and not img_args:
             h = self._timed(
                 ("splice", sb + pb, int(imgs["where_n"])),
                 timings,
@@ -1338,9 +1363,28 @@ class Rank:
         if self.vision is None:
             raise ValueError("this rank has no vision tower")
         t0 = time.time()
+        v, dev, out = self.vision, self.device, []
+        if v["kind"] == "unified":  # the 12B: one graph per image, its patches already merged
+            from .neuron_vision import UNIFIED_NAMES
+
+            for px, pos, n in zip(imgs["pixels"], imgs["positions"], imgs["soft"], strict=True):
+                p = torch.from_numpy(pos)
+                valid = (p != -1).all(dim=-1).to(torch.float32)
+                o = self._timed(
+                    ("v_unified", int(px.shape[0])),
+                    timings,
+                    torch.from_numpy(px).to(dev),
+                    p.clamp(min=0).to(dev),
+                    valid.to(dev),
+                    *[v[k] for k in UNIFIED_NAMES],
+                )
+                out.append(o[: int(n)])
+            if self.on_neuron:
+                torch.neuron.synchronize()
+            timings["vision_s"] = timings.get("vision_s", 0.0) + time.time() - t0
+            return torch.cat(out) if len(out) > 1 else out[0]
         from .neuron_vision import CLIP_NAMES
 
-        v, dev, out = self.vision, self.device, []
         for px, pos, n in zip(imgs["pixels"], imgs["positions"], imgs["soft"], strict=True):
             soft = int(px.shape[0]) // (int(self.vision_cfg.pooling_kernel_size) ** 2)
             tb = self.vision_tables(torch.from_numpy(pos), soft)
@@ -1385,7 +1429,7 @@ class Rank:
             name = f"{key[0]}{len(key[1])}/" + "/".join(map(str, key[2:]))
         else:
             name = "/".join(map(str, key))
-        if key[0] in ("embed", "final", "splice", "v_patch", "v_layer", "v_pool"):
+        if key[0] in ("embed", "final", "splice", "v_patch", "v_layer", "v_pool", "v_unified"):
             fn = self._fn((key[0],))
         elif key[0] in ("rows", "shared"):
             fn = self._fn(key[:2])
