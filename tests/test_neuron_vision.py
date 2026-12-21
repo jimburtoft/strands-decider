@@ -1,8 +1,8 @@
 """The Neuron backend's vision path on the host, in float32, against the transformers backend:
-tiny random checkpoints (tests/decision_support.py) -- the 26B-A4B's and 31B's tower, and the same
-with E2B's and E4B's tower settings (clipped linears, heads that don't divide the ranks) -- one
-rank (neuron_model.Rank on the CPU), joint and split packing, one and two images in the state; and
-a tower split over ranks it doesn't divide.
+tiny random checkpoints (tests/decision_support.py) of each design -- the 26B-A4B's and 31B's
+tower (bidirectional image blocks), E2B's and E4B's (clipped linears, per-layer inputs, KV-shared
+layers) and the 12B's encoder-free embedder -- one rank (neuron_model.Rank on the CPU), joint and
+split packing, one and two images in the state; and a tower split over ranks it doesn't divide.
 No NeuronCore."""
 
 from __future__ import annotations
@@ -15,7 +15,9 @@ pytest.importorskip("transformers")
 pytest.importorskip("safetensors")
 
 from decision_support import (  # noqa: E402
+    GEMMA4,
     GEMMA4_VISION,
+    UNIFIED,
     image_b64,
     model_checkpoint,
     request,
@@ -61,10 +63,9 @@ def _neuron_rows(path, rendered, joint: bool) -> np.ndarray:
         b = pack(
             state, questions, pad_id=0, state_buckets=(len(state) + 7,), question_buckets=(512,)
         )
-    import transformers
+    from strands_decider.backends.neuron import _image_processor
 
-    proc = transformers.Gemma4ImageProcessorPil.from_pretrained(str(path))
-    shim = type("S", (), {"image_processor": proc})()
+    shim = type("S", (), {"image_processor": _image_processor(str(path))})()
     pixels = NeuronBackend._image_inputs(shim, rendered.images)  # type: ignore[arg-type]
     b["images"] = NeuronBackend._image_batch(pixels, rendered.images, len(b["ids"]))
     with torch.no_grad():
@@ -100,7 +101,6 @@ def _clip(path, bound: float = 0.5) -> None:
     save_file(w, str(path / "model.safetensors"), metadata={"format": "pt"})
 
 
-CLIPPED_TOWER = "clipped"
 # The 26B-A4B's tower at 32 and 64 ranks splits its MLP columns over groups too (16 heads and
 # 4,304 columns: 16 groups each). Here 6 heads and 72 columns, which over 16 ranks split into 2
 # head groups and 8 MLP groups: the MLP groups (and differs from the heads' count).
@@ -109,19 +109,20 @@ GROUPED_MLP = {**CLIPPED, "intermediate_size": 72}
 
 
 def _ckpt(tmp_path, kind: str):
-    """The 26B-A4B's / 31B's tower (GEMMA4_VISION), or the same decoder with E2B's and E4B's
-    tower settings (CLIPPED_TOWER: clipped linears with bounds that bind, 6 heads; or
-    GROUPED_MLP_TOWER, the same with 72 MLP columns)."""
-    clipped = kind in (CLIPPED_TOWER, GROUPED_MLP_TOWER)
-    settings = {CLIPPED_TOWER: CLIPPED, GROUPED_MLP_TOWER: GROUPED_MLP}.get(kind)
-    path = model_checkpoint(tmp_path / "ckpt", GEMMA4_VISION, vision=settings)
-    if clipped:
+    """The 26B-A4B's / 31B's tower (GEMMA4_VISION), E2B's (GEMMA4: clipped, per-layer inputs,
+    KV-shared layers), the 12B's encoder-free embedder (UNIFIED), or GROUPED_MLP_TOWER: the
+    26B-A4B's decoder with a clipped tower of 6 heads and 72 MLP columns."""
+    if kind == GROUPED_MLP_TOWER:
+        path = model_checkpoint(tmp_path / "ckpt", GEMMA4_VISION, vision=GROUPED_MLP)
+    else:
+        path = model_checkpoint(tmp_path / "ckpt", kind, vision=CLIPPED if kind == GEMMA4 else None)
+    if kind in (GEMMA4, GROUPED_MLP_TOWER):
         _clip(path)
     _index(path)
     return path
 
 
-@pytest.mark.parametrize("kind", [GEMMA4_VISION, CLIPPED_TOWER])
+@pytest.mark.parametrize("kind", [GEMMA4_VISION, GEMMA4, UNIFIED])
 @pytest.mark.parametrize("n_images", [1, 2])
 @pytest.mark.parametrize("joint", [True, False])
 def test_image_rows_match_the_transformers_backend(
@@ -205,7 +206,7 @@ def test_vision_layer_ranks_sum_to_one_rank(tmp_path) -> None:
 
 @pytest.mark.parametrize(
     ("kind", "world"),
-    [(CLIPPED_TOWER, 2), (CLIPPED_TOWER, 4), (CLIPPED_TOWER, 8), (GROUPED_MLP_TOWER, 16)],
+    [(GEMMA4, 2), (GEMMA4, 4), (GEMMA4, 8), (GROUPED_MLP_TOWER, 16)],
 )
 def test_a_tower_that_does_not_divide_splits_over_groups(tmp_path, kind: str, world: int) -> None:
     """E2B's 12 heads over 8 ranks: here 6 heads and 96 MLP columns over 4 or 8 ranks, which
@@ -293,7 +294,7 @@ def test_vision_problem_allows_the_tiny_tower(tmp_path) -> None:
 def test_vision_problem_checks_inputs_and_weights(tmp_path) -> None:
     import json
 
-    from strands_decider.backends.neuron_vision import TOWER_WEIGHT, vision_problem
+    from strands_decider.backends.neuron_vision import TOWER_WEIGHT, UNIFIED_WEIGHT, vision_problem
 
     text_only = _vision_ckpt(tmp_path / "a", inputs=["text"])
     assert "takes no images" in vision_problem(str(text_only))
@@ -305,9 +306,9 @@ def test_vision_problem_checks_inputs_and_weights(tmp_path) -> None:
     assert TOWER_WEIGHT not in index["weight_map"]
     assert "no vision tower" in vision_problem(str(no_weights))
 
-    # Clipped linears (E2B's and E4B's tower) run, given their bounds; without them the tower
-    # is refused here rather than failing at rank load.
-    clipped = _ckpt(tmp_path / "c", CLIPPED_TOWER)
+    # Clipped linears (E2B, E4B) and the 12B's embedder run; a one-file checkpoint is read too.
+    # Without their clip bounds a clipped tower is refused here rather than failing at rank load.
+    clipped = _ckpt(tmp_path / "c", GEMMA4)
     assert vision_problem(str(clipped)) is None
     index = json.loads((clipped / "model.safetensors.index.json").read_text())
     index["weight_map"] = {
@@ -315,6 +316,15 @@ def test_vision_problem_checks_inputs_and_weights(tmp_path) -> None:
     }
     (clipped / "model.safetensors.index.json").write_text(json.dumps(index))
     assert "no clip bounds" in vision_problem(str(clipped))
+    unified = model_checkpoint(tmp_path / "d" / "ckpt", UNIFIED)
+    assert not (unified / "model.safetensors.index.json").exists()
+    assert vision_problem(str(unified)) is None
+    from safetensors.torch import load_file, save_file
+
+    w = load_file(str(unified / "model.safetensors"))
+    del w[UNIFIED_WEIGHT]
+    save_file(w, str(unified / "model.safetensors"), metadata={"format": "pt"})
+    assert "no vision tower" in vision_problem(str(unified))
 
 
 @pytest.mark.parametrize(

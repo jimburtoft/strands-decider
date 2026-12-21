@@ -20,6 +20,10 @@ over 8 ranks: 4 groups of 3 heads. g = 1 is the whole tower on every rank.
 Clipped linears (Gemma4ClippableLinear, `use_clipped_linears`: E2B, E4B) clamp each linear's input
 and output to the checkpoint's scalar bounds; a row-parallel linear's output is clamped after the
 all-reduce, on the whole sum.
+
+The 12B (Gemma4Unified) has no tower: `unified_embed` runs its encoder-free embedder (LayerNorm,
+dense, LayerNorm, factorized position embedding, LayerNorm, then the projection's RMSNorm and
+linear) as one graph, whole on every rank.
 """
 
 from __future__ import annotations
@@ -31,6 +35,7 @@ PREFIX = "model."
 TOWER_WEIGHT = PREFIX + "vision_tower.patch_embedder.input_proj.weight"
 # One of a clipped tower's bounds (load_vision reads every linear's four of every layer).
 CLIP_WEIGHT = PREFIX + "vision_tower.encoder.layers.0.self_attn.q_proj.input_min"
+UNIFIED_WEIGHT = PREFIX + "vision_embedder.patch_dense.weight"
 # A clipped layer's bounds per linear: input min, input max, output min, output max.
 CLIP_NAMES = ("c_q", "c_k", "c_v", "c_o", "c_gate", "c_up", "c_down")
 LAYER_NAMES = (
@@ -167,6 +172,51 @@ def vision_layer(
     return h + _rms(d, ln_post_ff, eps)
 
 
+def _layer_norm(x: Any, w: Any, b: Any, eps: float) -> Any:
+    """nn.LayerNorm in float32 (as torch computes it for bf16), back to x's dtype."""
+    import torch
+
+    y = torch.nn.functional.layer_norm(x.float(), (x.shape[-1],), w.float(), b.float(), eps)
+    return y.to(x.dtype)
+
+
+def unified_embed(
+    px: Any,
+    pos: Any,
+    valid: Any,
+    ln1_w: Any,
+    ln1_b: Any,
+    w_dense: Any,
+    b_dense: Any,
+    ln2_w: Any,
+    ln2_b: Any,
+    pos_table: Any,
+    lnp_w: Any,
+    lnp_b: Any,
+    w_proj: Any,
+    *,
+    eps: float,
+    ln_eps: float = 1e-5,
+) -> Any:
+    """Gemma4UnifiedVisionEmbedder then the projection (Gemma4UnifiedMultimodalEmbedder), on one
+    image's merged patches px [N, k^2 p^2 3] float32 in [0, 1]: LayerNorm, dense (with bias),
+    LayerNorm, plus the factorized position embedding (pos [N, 2] int64 clamped at 0, valid [N]:
+    1 for a patch, 0 for padding), LayerNorm, the unweighted RMSNorm and the projection. Returns
+    [N, text hidden]; rows past the image's patch count are padding."""
+    import torch
+
+    x = px.to(w_dense.dtype)
+    x = _layer_norm(x, ln1_w, ln1_b, ln_eps)
+    x = torch.matmul(x, w_dense) + b_dense
+    x = _layer_norm(x, ln2_w, ln2_b, ln_eps)
+    pe = torch.index_select(pos_table[:, 0], 0, pos[:, 0]) + torch.index_select(
+        pos_table[:, 1], 0, pos[:, 1]
+    )
+    x = x + pe * valid[:, None].to(pe.dtype)
+    x = _layer_norm(x, lnp_w, lnp_b, ln_eps)
+    return torch.matmul(_rms(x, None, eps), w_proj)
+
+
 def vision_pool(
     h: Any,
     pad: Any,
@@ -230,7 +280,7 @@ class VisionTables:
 
 
 def _weight_names(path: str) -> set[str] | None:
-    """The checkpoint's tensor names, from its index or (a one-file checkpoint) from
+    """The checkpoint's tensor names, from its index or (a one-file checkpoint, the 12B) from
     model.safetensors' header; None when neither can be read."""
     import json
     import os
@@ -248,13 +298,17 @@ def _weight_names(path: str) -> set[str] | None:
         return None
 
 
+def is_unified(vision_config: Any) -> bool:
+    return getattr(vision_config, "model_type", "") == "gemma4_unified_vision"
+
+
 def vision_problem(path: str) -> str | None:
     """Why the checkpoint at `path` can't run its vision tower, or None when it can. Decided once
     on the host, before any rank starts, from what the ranks would load: decision_config.json
-    must take images, the config must have Gemma 4's vision tower and the weights its tensors
-    (with clipped linears, their bounds too). Any number of ranks works: a tower whose heads or
-    MLP columns don't divide them splits over fewer groups (load_vision), so the ranks don't
-    enter into it."""
+    must take images, the config must have a vision tower (Gemma 4's, or the 12B's encoder-free
+    embedder) and the weights its tensors (with clipped linears, their bounds too). Any number of
+    ranks works: a tower whose heads or MLP columns don't divide them splits over fewer groups
+    (load_vision), so the ranks don't enter into it."""
     import transformers
 
     from ..core import DecisionConfig
@@ -268,9 +322,9 @@ def vision_problem(path: str) -> str | None:
     names = _weight_names(path)
     if names is None:
         return "its weight names can't be read"
-    if TOWER_WEIGHT not in names:
+    if (UNIFIED_WEIGHT if is_unified(vc) else TOWER_WEIGHT) not in names:
         return "its weights have no vision tower"
-    if getattr(vc, "model_type", "gemma4_vision") != "gemma4_vision":
+    if not is_unified(vc) and getattr(vc, "model_type", "gemma4_vision") != "gemma4_vision":
         return f"its vision tower ({vc.model_type}) isn't one the Neuron backend runs"
     if getattr(vc, "use_clipped_linears", False) and CLIP_WEIGHT not in names:
         return "its vision tower has clipped linears, but its weights have no clip bounds"
@@ -292,6 +346,8 @@ def load_vision(
     def lin(name: str) -> Any:
         return get(name).t()
 
+    if is_unified(vision_config):
+        return _load_unified(get, dtype, dev)
     heads, hd = int(vision_config.num_attention_heads), int(vision_config.head_dim)
     inter = int(vision_config.intermediate_size)
     # Heads and MLP columns over gcd(n, world) groups of ranks (rank r in group r % g); the
@@ -368,3 +424,35 @@ _CLIPPED = (
     "mlp.up_proj",
     "mlp.down_proj",
 )
+UNIFIED_NAMES = (
+    "ln1_w",
+    "ln1_b",
+    "w_dense",
+    "b_dense",
+    "ln2_w",
+    "ln2_b",
+    "pos_table",
+    "lnp_w",
+    "lnp_b",
+    "w_proj",
+)
+
+
+def _load_unified(get: Any, dtype: Any, dev: Any) -> dict[str, Any]:
+    """The 12B's encoder-free embedder, whole on every rank (41 M parameters)."""
+    p = PREFIX + "vision_embedder."
+    w = {
+        "ln1_w": get(p + "patch_ln1.weight"),
+        "ln1_b": get(p + "patch_ln1.bias"),
+        "w_dense": get(p + "patch_dense.weight").t(),
+        "b_dense": get(p + "patch_dense.bias"),
+        "ln2_w": get(p + "patch_ln2.weight"),
+        "ln2_b": get(p + "patch_ln2.bias"),
+        "pos_table": get(p + "pos_embedding"),  # [posemb, 2, D]
+        "lnp_w": get(p + "pos_norm.weight"),
+        "lnp_b": get(p + "pos_norm.bias"),
+        "w_proj": get(PREFIX + "embed_vision.embedding_projection.weight").t(),
+    }
+    out: dict[str, Any] = {k: v.to(dtype).contiguous().to(dev) for k, v in w.items()}
+    out["kind"] = "unified"
+    return out
