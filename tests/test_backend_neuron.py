@@ -260,12 +260,14 @@ def test_each_question_is_answered_as_if_alone(ckpt, neuron):
 def test_packed_requests_are_answered_as_if_alone(ckpt, cpu, neuron):
     """Cross-request packing (max_requests_per_pass 4): three requests' questions in one pass,
     through forward_many and through concurrent forward calls. Requests that fit one 128-token
-    bucket together run the same graph alone and packed (only masked keys differ): held to
-    SAME. Requests whose pass moves to a larger bucket (another graph): held to twice the CPU's
-    own bf16 error, as other graph changes are."""
+    bucket together run the same graph alone and packed (only masked keys and the request's
+    offset in the bucket differ): in float32 held to SAME, which a mask that let another
+    request's keys in would break. In bf16 the offset changes the softmax's summation order, and
+    on a tiny random model that rounding grows layer by layer (E4B's design: 0.06 of the scale),
+    so bf16 is held to twice the CPU's own bf16 error, as other graph changes are."""
     import threading
 
-    backend = neuron(max_requests_per_pass=4)
+    exact = neuron(dtype="float32", max_requests_per_pass=4)
     small = [
         (s, [q1, q2])
         for s, q1, q2 in (
@@ -275,11 +277,18 @@ def test_packed_requests_are_answered_as_if_alone(ckpt, cpu, neuron):
         )
     ]
     assert sum(len(s) + sum(map(len, q)) for s, q in small) <= 128
+    alone = [exact.forward_many([r])[0] for r in small]
+    packed = exact.forward_many(small)
+    assert exact.pack_stats["max_requests"] == 3
+    for a, p in zip(alone, packed, strict=True):
+        assert _rel(a, p) < SAME, _rel(a, p)
+    backend = neuron(max_requests_per_pass=4)
     alone = [backend.forward_many([r])[0] for r in small]
     packed = backend.forward_many(small)
     assert backend.pack_stats["max_requests"] == 3
-    for a, p in zip(alone, packed, strict=True):
-        assert _rel(a, p) < SAME, _rel(a, p)
+    bounds = [_bf16_bound(cpu, s, qs) for s, qs in small]
+    for a, p, bound in zip(alone, packed, bounds, strict=True):
+        assert _rel(a, p) < bound, (_rel(a, p), bound)
     got: dict = {}
     th = [
         threading.Thread(target=lambda i=i: got.__setitem__(i, backend.forward(*small[i])))
@@ -290,7 +299,7 @@ def test_packed_requests_are_answered_as_if_alone(ckpt, cpu, neuron):
     for t in th:
         t.join()
     for i, a in enumerate(alone):
-        assert _rel(a, got[i]) < SAME, (i, _rel(a, got[i]))
+        assert _rel(a, got[i]) < bounds[i], (i, _rel(a, got[i]), bounds[i])
     big = [
         (s, [q1, q2])
         for s, q1, q2 in (
