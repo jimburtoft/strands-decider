@@ -159,6 +159,51 @@ def test_packed_rows_equal_each_requests_own_pass(tmp_path, moe: bool) -> None:
             off += len(qs)
 
 
+@pytest.mark.parametrize("layout", ["31B", "26B-A4B", "E2B", "E4B", "12B"])
+def test_packed_rows_equal_each_requests_own_pass_on_every_layout(tmp_path, layout: str) -> None:
+    """The same on each checkpoint's design (test_backend_neuron.LAYOUTS): the E2B's and E4B's
+    KV-shared layers run on the read rows only, and each row must see its own request's state
+    there too, not request 0's; the 12B is Gemma4Unified's text model."""
+    import json
+
+    from decision_support import model_checkpoint
+    from safetensors import safe_open
+    from test_backend_neuron import LAYOUTS
+
+    from strands_decider.backends.neuron_model import Rank
+    from strands_decider.backends.transformers import load_backend
+
+    spec = LAYOUTS[layout]
+    path = model_checkpoint(tmp_path / "ckpt", spec["kind"], text=spec["text"])
+    with safe_open(str(path / "model.safetensors"), framework="pt") as f:
+        names = list(f.keys())
+    index = {"weight_map": dict.fromkeys(names, "model.safetensors")}
+    (path / "model.safetensors.index.json").write_text(json.dumps(index))
+    rng = np.random.default_rng(1)
+    reqs = [
+        (
+            [int(x) for x in rng.integers(10, 200, s)],
+            [[int(x) for x in rng.integers(10, 200, n)] for n in qs],
+        )
+        for s, qs in ((23, (5, 1, 9)), (4, (7,)), (31, (2, 12)))
+    ]
+    cpu = load_backend(str(path), dtype="float32", reuse_state=False)
+    opts = {"device": "cpu", "dtype": "float32", "compile": False, "max_positions": 1024}
+    with torch.no_grad():
+        rank = Rank(str(path), 1, 0, opts)
+        packed, _ = rank.forward(pack_many(reqs, pad_id=0))
+        off = 0
+        for state, qs in reqs:
+            alone, _ = rank.forward(pack_joint(state, qs, pad_id=0))
+            np.testing.assert_allclose(
+                packed[off : off + len(qs)], alone[: len(qs)], rtol=2e-5, atol=2e-5
+            )
+            ref = cpu.forward(state, qs)
+            scale = max(1.0, float(np.abs(ref).max()))
+            assert float(np.abs(packed[off : off + len(qs)] - ref).max()) / scale < 2e-4
+            off += len(qs)
+
+
 class _FakeBackend:
     """A NeuronBackend without ranks: _run returns each packed question's row as the sum of
     its request's state ids and its own ids (what the question would see alone), and records the
