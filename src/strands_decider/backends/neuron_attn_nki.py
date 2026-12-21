@@ -66,6 +66,21 @@ def attn_tables(
         if len(q):
             tiles[0, 2 * t] = int(np.min(q[:, 2])) // KT
             tiles[0, 2 * t + 1] = -(-int(np.max(q[:, 3])) // KT)
+    if tile_multiple > 1:
+        # The physical cores take query tiles c * per + i (core c); their loops must run the same
+        # trip counts (they synchronise inside the kernel; uneven counts hang on the device), so
+        # the i-th tile of every core loops over the union of their key tiles. The extra key
+        # tiles are masked for its rows (range_select), so the result is the same.
+        per = nt // tile_multiple
+        for i in range(per):
+            idx = [c * per + i for c in range(tile_multiple)]
+            live = [j for j in idx if tiles[0, 2 * j + 1] > tiles[0, 2 * j]]
+            if not live:
+                continue
+            lo = min(int(tiles[0, 2 * j]) for j in live)
+            hi = max(int(tiles[0, 2 * j + 1]) for j in live)
+            for j in idx:
+                tiles[0, 2 * j], tiles[0, 2 * j + 1] = lo, hi
     return rows, tiles
 
 
