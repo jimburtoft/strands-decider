@@ -1214,7 +1214,8 @@ class Rank:
         timings: dict[str, float] = {}
         n_layers, ns = len(self.layer_types), self.first_shared
         imgs: dict[str, Any] | None = batch.get("images")  # type: ignore[assignment]
-        ple, img_args = None, ()
+        ple = None
+        img_args: tuple[Any, ...] = ()
         if self.ple_dim and imgs is not None:
             # Per-layer inputs see the pad token's id at an image's placeholders (Gemma4Model's
             # llm_input_ids) and the merged embeddings: the soft tokens go in inside the embed graph.
