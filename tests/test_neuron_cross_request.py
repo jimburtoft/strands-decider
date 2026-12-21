@@ -179,6 +179,7 @@ class _FakeBackend:
         b.max_requests_per_pass = opts.get("k", 4)
         b.pack_max_tokens = opts.get("tokens", 4096)
         b.pack_wait_s = opts.get("wait", 0.0)
+        b.pack_min_queue = opts.get("min_queue", 2)
         b._queue, b._queued, b._packer = [], threading.Condition(), None
         b.pack_stats = {"passes": 0, "requests": 0, "max_requests": 0}
         b._lock, b._req, b.last_timings = threading.Lock(), 0, {}
@@ -238,6 +239,34 @@ def test_concurrent_forwards_share_passes() -> None:
     assert len(b.calls) < 8 and b.pack_stats["requests"] == 8
     assert b.pack_stats["max_requests"] <= 4
     b._closed = True
+
+
+def test_a_shallow_queue_runs_its_head_alone() -> None:
+    """With pack_min_queue 4, a pass takes several requests only once 4 are queued: fewer run
+    one per pass (the same answers either way)."""
+    b = _FakeBackend(k=8, min_queue=4, pass_s=0.05)
+    reqs = _requests()[:3]
+    got: dict = {}
+    th = [
+        threading.Thread(target=lambda i=i: got.__setitem__(i, b.forward(*reqs[i])))
+        for i in range(3)
+    ]
+    for t in th:
+        t.start()
+        time.sleep(0.01)
+    for t in th:
+        t.join()
+    for i, (s, qs) in enumerate(reqs):
+        np.testing.assert_array_equal(got[i], _want(s, qs))
+    assert b.pack_stats["max_requests"] == 1
+    b2 = _FakeBackend(k=8, min_queue=2, pass_s=0.05)
+    th = [threading.Thread(target=lambda i=i: b2.forward(*reqs[i])) for i in range(3)]
+    for t in th:
+        t.start()
+        time.sleep(0.01)
+    for t in th:
+        t.join()
+    assert b2.pack_stats["max_requests"] >= 2
 
 
 def test_errors_reach_every_caller_in_the_pass() -> None:
