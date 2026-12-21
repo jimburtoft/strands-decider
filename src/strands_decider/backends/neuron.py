@@ -518,9 +518,7 @@ class NeuronBackend:
             if self.vision_problem is None:
                 from .images import load_image_processor
 
-                self.image_processor = load_image_processor(
-                    path, lambda: transformers.Gemma4ImageProcessorPil.from_pretrained(path)
-                )
+                self.image_processor = load_image_processor(path, lambda: _image_processor(path))
                 if self.image_processor is None:
                     self.vision_problem = "its image processor didn't load"
             if self.vision_problem is not None:
@@ -1048,6 +1046,16 @@ class NeuronBackend:
 def _warm_shape(spec: str) -> tuple[int, int, int]:
     s, qt, nq = (int(x) for x in spec.split(":"))
     return s, qt, nq
+
+
+def _image_processor(path: str) -> Any:
+    """Gemma 4's PIL image processor, or the 12B's (Gemma4Unified), which exists only on
+    torchvision."""
+    import transformers
+
+    if transformers.AutoConfig.from_pretrained(path).model_type == "gemma4_unified":
+        return transformers.Gemma4UnifiedImageProcessor.from_pretrained(path)
+    return transformers.Gemma4ImageProcessorPil.from_pretrained(path)
 
 
 def default_tp(path: str) -> int:
