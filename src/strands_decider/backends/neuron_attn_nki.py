@@ -41,8 +41,11 @@ def attn_tables(
     state_len: int,
     spans: list[tuple[int, int, int]],
     state_ranges: np.ndarray | None = None,
+    tile_multiple: int = 1,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """The kernel's mask tables for `n_rows` query rows (padded to whole 128-row tiles) that all see
+    """The kernel's mask tables for `n_rows` query rows (padded to whole 128-row tiles, and to a
+    multiple of `tile_multiple` tiles: the merge kernel splits the tiles over the physical cores
+    when the heads don't split over them) that all see
     keys [0, state_len), where spans (row_start, row_end, key_start) give a question's rows and its
     keys [key_start, key_start + row_end - row_start). With `state_ranges` [n_rows, 2] each row
     sees its own state's keys [lo, hi) instead (several requests packed in one pass).
@@ -51,7 +54,7 @@ def attn_tables(
     tiles [1, 2 * Tq / 128] int32: each query tile's question key tiles [lo, hi) (lo = hi: none)."""
     if state_len < 1:
         raise ValueError("the kernel needs at least one state key per row")
-    tq = -(-n_rows // P) * P
+    tq = -(-n_rows // (P * tile_multiple)) * P * tile_multiple
     rows = np.zeros((tq, 4), dtype=np.float32)
     rows[:, 1] = state_len
     if state_ranges is not None:
@@ -73,7 +76,7 @@ def attn_tables(
 
 
 def batch_tables(
-    qid: np.ndarray, state_bucket: int, state_valid: np.ndarray
+    qid: np.ndarray, state_bucket: int, state_valid: np.ndarray, tile_multiple: int = 1
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """attn_tables for one packed pass (neuron.pack / pack_joint / pack_many): the joint pass's
     rows are all its tokens (qid STATE - r for request r's state, a question's index, -1 for
@@ -102,7 +105,7 @@ def batch_tables(
         for run in np.split(idx, cut):
             r0, r1 = int(run[0]), int(run[-1]) + 1
             spans.append((r0, r1, base + r0))
-    rows, tiles = attn_tables(len(qid), s, spans, ranges)
+    rows, tiles = attn_tables(len(qid), s, spans, ranges, tile_multiple)
     return rows, tiles, np.array([float(s)], dtype=np.float32)
 
 
@@ -121,7 +124,9 @@ def _build_kernel(ncores: int = 1) -> Any:
         softmax statistics (cache_softmax: row 128 g + p at [., p, g]); rows [Tq, 4] float32 and
         tiles [1, 2 Tq/128] int32 from attn_tables. Query head h uses key/value head
         h // (NQ / NKV). Returns [NQ, Tq, d] bf16: the attention over the state's keys and each
-        row's own question's keys."""
+        row's own question's keys. With several physical cores, each takes NQ / ncores heads, or,
+        when the heads don't split over them (one head per rank: the 12B at TP16, E2B and E4B at
+        TP8), every head and Tq / (128 ncores) query tiles (attn_tables' tile_multiple)."""
         NQ, D, TQ = qt.shape
         NKV = kt.shape[0]
         TK = kt.shape[2]
@@ -130,10 +135,15 @@ def _build_kernel(ncores: int = 1) -> Any:
         NT = TQ // P
         NK = TK // KT
         VR = KT // P
-        if NQ % ncores:
-            raise ValueError(f"{NQ} query heads don't split over {ncores} cores")
         core = nl.program_id(axis=0) if ncores > 1 else 0
-        hpc = NQ // ncores
+        if NQ % ncores == 0:  # the heads over the cores, every query tile on each
+            hpc, h0 = NQ // ncores, core * (NQ // ncores)
+            t_lo, t_hi = 0, NT
+        else:  # every head on each core, the query tiles over the cores
+            if NT % ncores:
+                raise ValueError(f"{NT} query tiles don't split over {ncores} cores")
+            hpc, h0 = NQ, 0
+            t_lo, t_hi = core * (NT // ncores), (core + 1) * (NT // ncores)
         out = nl.ndarray((NQ, TQ, D), dtype=qt.dtype, buffer=nl.shared_hbm)
         ident = nl.shared_identity_matrix(P, dtype=nl.bfloat16)
 
@@ -150,7 +160,7 @@ def _build_kernel(ncores: int = 1) -> Any:
 
         # This core's query heads, grouped by their key/value head.
         groups: list[list[Any]] = []
-        for h in range(core * hpc, (core + 1) * hpc):
+        for h in range(h0, h0 + hpc):
             if groups and groups[-1][0] == h // G:
                 groups[-1][1].append(h)
             else:
@@ -159,14 +169,14 @@ def _build_kernel(ncores: int = 1) -> Any:
         # The softmax statistics of this core's heads, every query tile at once.
         stats = []
         for x in range(hpc):
-            h = core * hpc + x
+            h = h0 + x
             mx = nl.ndarray((P, NT), dtype=nl.float32, buffer=nl.sbuf)
             nisa.dma_copy(dst=mx, src=neg_max[h, 0:P, 0:NT])
             rx = nl.ndarray((P, NT), dtype=nl.float32, buffer=nl.sbuf)
             nisa.dma_copy(dst=rx, src=recip[h, 0:P, 0:NT])
             stats.append((mx, rx))
 
-        for t in range(NT):
+        for t in range(t_lo, t_hi):
             r0 = t * P
             rb = nl.ndarray((P, 2), dtype=nl.float32, buffer=nl.sbuf)
             nisa.dma_copy(dst=rb, src=rows[r0 : r0 + P, 2:4])
@@ -179,7 +189,7 @@ def _build_kernel(ncores: int = 1) -> Any:
                 qs, m, lsum, acc = [], [], [], []
                 for x in range(hg):
                     h = hs[x]
-                    st = stats[h - core * hpc]
+                    st = stats[h - h0]
                     qx = nl.ndarray((P, DC, P), dtype=nl.bfloat16, buffer=nl.sbuf)
                     nisa.dma_copy(
                         dst=qx,
