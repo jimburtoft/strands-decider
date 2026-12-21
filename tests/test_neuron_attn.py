@@ -149,7 +149,7 @@ def test_kernel_matches_reference_on_a_neuroncore(joint: bool, d: int, ql: int, 
 
 
 @pytest.mark.neuron
-@pytest.mark.parametrize(("d", "ql", "kvl"), [(256, 4, 2), (512, 2, 1)])
+@pytest.mark.parametrize(("d", "ql", "kvl"), [(256, 4, 2), (512, 2, 1), (256, 1, 1)])
 def test_kernel_matches_reference_on_packed_requests(d: int, ql: int, kvl: int) -> None:
     """Three requests in one pass (neuron.pack_many): attention_cte bounded to each row's own
     state, then the merge kernel, against the numpy reference on a NeuronCore."""
@@ -166,8 +166,6 @@ def test_kernel_matches_reference_on_packed_requests(d: int, ql: int, kvl: int) 
     )
     from strands_decider.backends.neuron_moe_nki import lnc
 
-    if ql % lnc():
-        pytest.skip("the kernel splits the query heads over the logical core's physical cores")
     _kernel()
     rng = np.random.default_rng(4)
     reqs = [
@@ -175,7 +173,7 @@ def test_kernel_matches_reference_on_packed_requests(d: int, ql: int, kvl: int) 
         for s, qs in ((700, (5, 140)), (20, (600,)), (900, (1, 1, 30)))
     ]
     b = pack_many(reqs, pad_id=0)
-    rows, tiles, s = batch_tables(b["qid"], 0, b["state_valid"])
+    rows, tiles, s = batch_tables(b["qid"], 0, b["state_valid"], lnc() if ql % lnc() else 1)
     t = len(b["qid"])
     g = torch.Generator().manual_seed(2)
     q = torch.randn(t, ql, d, generator=g).bfloat16()
