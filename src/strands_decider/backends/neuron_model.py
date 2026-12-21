@@ -667,8 +667,9 @@ def rows_of(
     gather: Any = None,
 ) -> tuple[Any, ...]:
     """Into the KV-shared layers: h at the read rows [R, D] (gathered first under sequence
-    parallelism), their cos and sin, and each row's mask over the T keys [R, T]: the state's
-    real tokens and its own question's."""
+    parallelism), their cos and sin, and each row's mask over the T keys [R, T]: its own
+    request's state's real tokens and its own question's. In the joint pass state_valid is each
+    token's request (neuron.pack_many: request r's state tokens have qid STATE - r)."""
     import torch
 
     if gather is not None:
@@ -676,10 +677,15 @@ def rows_of(
     if state_len:  # the split pass: the state's slots, then the questions' (qid)
         one = torch.ones_like(qid[:1])
         kq = torch.cat([torch.where(state_valid, one * STATE, one * -1), qid])
+        rq = torch.index_select(kq, 0, rows)
+        allowed = (kq[None, :] == STATE) | ((kq[None, :] == rq[:, None]) & (kq[None, :] >= 0))
     else:
-        kq = qid
-    rq = torch.index_select(kq, 0, rows)
-    allowed = (kq[None, :] == STATE) | ((kq[None, :] == rq[:, None]) & (kq[None, :] >= 0))
+        rq = torch.index_select(qid, 0, rows)
+        rs = torch.index_select(state_valid, 0, rows)
+        own = state_valid[None, :] == rs[:, None]
+        allowed = ((qid[None, :] <= STATE) & own) | (
+            (qid[None, :] == rq[:, None]) & (qid[None, :] >= 0)
+        )
     zero = torch.zeros((), dtype=torch.float32, device=h.device)
     neg = torch.full((), NEG, dtype=torch.float32, device=h.device)
     p = torch.index_select(positions, 0, rows)
