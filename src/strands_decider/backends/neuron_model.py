@@ -647,7 +647,7 @@ class Shards:
         return name in self.where
 
     def get_full(self, name: str) -> Any:
-        return self.files[self.where[name]].get_slice(name)[:]
+        return self.files[self.where[name]].get_tensor(name)
 
     def get(
         self, key: str, rows: tuple[int, int] | None = None, cols: tuple[int, int] | None = None
@@ -845,7 +845,8 @@ class Rank:
         self.scale = torch.tensor(text.hidden_size**0.5, dtype=torch.float32).to(bf16).to(dev)
         self.norm = sh.get("norm.weight").to(bf16).to(dev)
         # The vision tower (~0.4 B parameters): each encoder layer split over the ranks by heads
-        # and MLP columns; every rank splices the soft tokens into its own token slice.
+        # and MLP columns (over fewer groups of ranks when they don't divide: neuron_vision);
+        # every rank splices the soft tokens into its own token slice.
         self.vision: dict[str, Any] | None = None
         vc = getattr(config, "vision_config", None)
         # The host decided (neuron_vision.vision_problem) that the tower loads and splits over
@@ -897,14 +898,15 @@ class Rank:
             from .neuron_vision import vision_layer, vision_patch, vision_pool
 
             vc = self.vision_cfg
+            assert self.vision is not None
             if kind == "v_patch":
                 f = vision_patch
             elif kind == "v_layer":
                 f = functools.partial(
                     vision_layer,
-                    heads=int(vc.num_attention_heads) // self.world,
+                    heads=int(self.vision["heads"]),
                     eps=float(vc.rms_norm_eps),
-                    reduce=self.all_reduce,
+                    reduce=self.all_reduce if self.world > 1 else None,
                 )
             else:
                 f = functools.partial(
@@ -1056,6 +1058,8 @@ class Rank:
         if self.vision is None:
             raise ValueError("this rank has no vision tower")
         t0 = time.time()
+        from .neuron_vision import CLIP_NAMES
+
         v, dev, out = self.vision, self.device, []
         for px, pos, n in zip(imgs["pixels"], imgs["positions"], imgs["soft"], strict=True):
             soft = int(px.shape[0]) // (int(self.vision_cfg.pooling_kernel_size) ** 2)
@@ -1075,6 +1079,7 @@ class Rank:
                     sin,
                     bias,
                     *[lw[k] for k in VISION_LAYER_NAMES],
+                    *[lw[k] for k in CLIP_NAMES if k in lw],
                 )
             o = self._timed(
                 ("v_pool", soft),
