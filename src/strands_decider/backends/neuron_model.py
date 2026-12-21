@@ -673,15 +673,14 @@ class Rank:
         # neuron.MEASURED). One trn2 device, 26B-A4B, JevBench 30 questions: +7 % at LNC=1 TP8 (from
         # 2,048 tokens), +10 % at LNC=2 TP4 (from 3,072); shorter passes are faster with torch's
         # attention. The kernel splits a rank's query heads over the logical core's physical cores
-        # and takes head dims of 128..512 in steps of 128.
+        # (or, with one head per rank at LNC=2 -- the 12B at TP16, E2B and E4B at TP8 -- its query
+        # tiles) and takes head dims of 128..512 in steps of 128.
         self.nki_joint = (
             bool(opts.get("nki_joint", False))
             and self.on_neuron
-            and all(
-                s.q_local % _lnc() == 0 and s.head_dim % 128 == 0 and s.head_dim <= 512
-                for s in self.shapes.values()
-            )
+            and all(s.head_dim % 128 == 0 and s.head_dim <= 512 for s in self.shapes.values())
         )
+        self.nki_tiles = _lnc() if any(s.q_local % _lnc() for s in self.shapes.values()) else 1
         self.nki_joint_min = int(opts.get("nki_joint_min", 2048 if _lnc() == 1 else 3072))
         if self.nki_joint:
             from .neuron_attn_nki import _kernel
@@ -865,7 +864,7 @@ class Rank:
         if self.nki_joint and sb + pb >= self.nki_joint_min:
             from .neuron_attn_nki import batch_tables
 
-            tabs = batch_tables(batch["qid"], sb, batch["state_valid"])
+            tabs = batch_tables(batch["qid"], sb, batch["state_valid"], self.nki_tiles)
             a_rows, a_tiles, a_state = (torch.from_numpy(x).to(dev) for x in tabs)
         else:  # unused by the graphs: placeholders of fixed shape
             a_rows = a_tiles = a_state = state_valid
