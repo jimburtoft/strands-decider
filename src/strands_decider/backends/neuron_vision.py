@@ -11,14 +11,26 @@ on the host, with transformers' own code where it has one.
 
 Every rank of a copy holds its share of each encoder layer (heads and MLP columns) and the
 whole patch embedding and pooling; neuron_model.splice puts the soft tokens into the state.
+When the heads (or the MLP columns) don't divide the ranks, they split over g = gcd(heads, ranks)
+groups of ranks instead: each group holds 1/g of them, the ranks of a group compute the same
+partial sums, and the row-parallel weights are scaled by g / ranks so that the all-reduce still
+sums to one tower's output (a power of two, exact, when the ranks are). E2B's and E4B's 12 heads
+over 8 ranks: 4 groups of 3 heads. g = 1 is the whole tower on every rank.
+
+Clipped linears (Gemma4ClippableLinear, `use_clipped_linears`: E2B, E4B) clamp each linear's input
+and output to the checkpoint's scalar bounds; a row-parallel linear's output is clamped after the
+all-reduce, on the whole sum.
 """
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 PREFIX = "model."
 TOWER_WEIGHT = PREFIX + "vision_tower.patch_embedder.input_proj.weight"
+# A clipped layer's bounds per linear: input min, input max, output min, output max.
+CLIP_NAMES = ("c_q", "c_k", "c_v", "c_o", "c_gate", "c_up", "c_down")
 LAYER_NAMES = (
     "ln_in",
     "w_q",
@@ -101,7 +113,7 @@ def vision_layer(
     w_up: Any,
     w_down: Any,
     ln_post_ff: Any,
-    *,
+    *clips: Any,
     heads: int,
     eps: float,
     q_chunk: int = 0,
@@ -111,14 +123,26 @@ def vision_layer(
     patches (bias [L] float32: 0 for a patch, a large negative for padding), scaling 1.0,
     probabilities in float32 cast to the values' dtype; then the gated GELU(tanh) MLP. Under
     tensor parallelism the rank holds `heads` of the heads and its share of the MLP's columns,
-    and `reduce` (an all-reduce) sums the row-parallel o_proj and down_proj outputs."""
+    and `reduce` (an all-reduce) sums the row-parallel o_proj and down_proj outputs. With clipped
+    linears, `clips` holds each linear's bounds [4] (CLIP_NAMES)."""
     import torch
+
+    bounds = dict(zip(CLIP_NAMES, clips, strict=True)) if clips else {}
+
+    def cin(x: Any, name: str) -> Any:
+        return torch.clamp(x, bounds[name][0], bounds[name][1]) if bounds else x
+
+    def cout(x: Any, name: str) -> Any:
+        return torch.clamp(x, bounds[name][2], bounds[name][3]) if bounds else x
+
+    def lin(x: Any, w: Any, name: str) -> Any:  # a column-parallel linear: clamped whole here
+        return cout(torch.matmul(cin(x, name), w), name)
 
     t = h.shape[0]
     x = _rms(h, ln_in, eps)
-    q = torch.matmul(x, w_q).reshape(t, heads, -1)
-    k = torch.matmul(x, w_k).reshape(t, heads, -1)
-    v = torch.matmul(x, w_v).reshape(t, heads, -1)
+    q = lin(x, w_q, "c_q").reshape(t, heads, -1)
+    k = lin(x, w_k, "c_k").reshape(t, heads, -1)
+    v = lin(x, w_v, "c_v").reshape(t, heads, -1)
     q = _rope2d(_rms(q, q_norm, eps), cos, sin).permute(1, 0, 2)
     k = _rope2d(_rms(k, k_norm, eps), cos, sin).permute(1, 0, 2)
     v = _rms(v, None, eps).permute(1, 0, 2)
@@ -129,14 +153,16 @@ def vision_layer(
         p = torch.softmax(s, dim=-1).to(v.dtype)
         outs.append(torch.matmul(p, v))
     a = torch.cat(outs, dim=1).permute(1, 0, 2).reshape(t, -1)
-    o = torch.matmul(a, w_o)
-    h = h + _rms(o if reduce is None else reduce(o), ln_post_attn, eps)
+    o = torch.matmul(cin(a, "c_o"), w_o)  # row-parallel: its output clamped after the sum
+    o = cout(o if reduce is None else reduce(o), "c_o")
+    h = h + _rms(o, ln_post_attn, eps)
     x = _rms(h, ln_pre_ff, eps)
-    m = torch.nn.functional.gelu(torch.matmul(x, w_gate), approximate="tanh") * torch.matmul(
-        x, w_up
+    m = torch.nn.functional.gelu(lin(x, w_gate, "c_gate"), approximate="tanh") * lin(
+        x, w_up, "c_up"
     )
-    d = torch.matmul(m, w_down)
-    return h + _rms(d if reduce is None else reduce(d), ln_post_ff, eps)
+    d = torch.matmul(cin(m, "c_down"), w_down)
+    d = cout(d if reduce is None else reduce(d), "c_down")
+    return h + _rms(d, ln_post_ff, eps)
 
 
 def vision_pool(
@@ -201,15 +227,31 @@ class VisionTables:
         }
 
 
-def vision_problem(path: str, world: int) -> str | None:
-    """Why the checkpoint at `path` can't run its vision tower over `world` ranks, or None when it
-    can. Decided once on the host, before any rank starts, from what the ranks would load:
-    decision_config.json must take images, the config must have a vision tower and the weights
-    its tensors; the tower's heads and MLP columns must split evenly over the ranks (16 heads and
-    4,304 columns: up to 16 ranks, not 32 or 64); clipped linears (E2B, E4B) are not supported."""
+def _weight_names(path: str) -> set[str] | None:
+    """The checkpoint's tensor names, from its index or (a one-file checkpoint) from
+    model.safetensors' header; None when neither can be read."""
     import json
     import os
 
+    index = os.path.join(path, "model.safetensors.index.json")
+    try:
+        if os.path.exists(index):
+            with open(index) as f:
+                return set(json.load(f)["weight_map"])
+        from safetensors import safe_open
+
+        with safe_open(os.path.join(path, "model.safetensors"), framework="pt") as f:
+            return set(f.keys())
+    except (OSError, KeyError, ValueError):
+        return None
+
+
+def vision_problem(path: str, world: int) -> str | None:
+    """Why the checkpoint at `path` can't run its vision tower over `world` ranks, or None when it
+    can. Decided once on the host, before any rank starts, from what the ranks would load:
+    decision_config.json must take images, the config must have Gemma 4's vision tower and the
+    weights its tensors. Any number of ranks works: a
+    tower whose heads or MLP columns don't divide them splits over fewer groups (load_vision)."""
     import transformers
 
     from ..core import DecisionConfig
@@ -220,23 +262,20 @@ def vision_problem(path: str, world: int) -> str | None:
     vc = getattr(transformers.AutoConfig.from_pretrained(path), "vision_config", None)
     if vc is None:
         return "it has no vision tower"
-    index = os.path.join(path, "model.safetensors.index.json")
-    try:
-        with open(index) as f:
-            names = json.load(f)["weight_map"]
-    except (OSError, KeyError, ValueError):
-        return "its weight index can't be read"
+    names = _weight_names(path)
+    if names is None:
+        return "its weight names can't be read"
     if TOWER_WEIGHT not in names:
         return "its weights have no vision tower"
-    if getattr(vc, "use_clipped_linears", False):
-        return "its vision tower uses clipped linears, which the Neuron backend doesn't run"
-    heads, inter = int(vc.num_attention_heads), int(vc.intermediate_size)
-    if heads % world or inter % world:
-        return (
-            f"its vision tower ({heads} heads, {inter} MLP columns) doesn't split over "
-            f"{world} NeuronCores"
-        )
+    if getattr(vc, "model_type", "gemma4_vision") != "gemma4_vision":
+        return f"its vision tower ({vc.model_type}) isn't one the Neuron backend runs"
+    del world
     return None
+
+
+def split_groups(n: int, world: int) -> int:
+    """The groups `n` heads (or MLP columns) split over across `world` ranks: gcd(n, world)."""
+    return math.gcd(n, world)
 
 
 def load_vision(
@@ -251,10 +290,13 @@ def load_vision(
 
     heads, hd = int(vision_config.num_attention_heads), int(vision_config.head_dim)
     inter = int(vision_config.intermediate_size)
-    if heads % world or inter % world:
-        raise ValueError(f"the vision tower doesn't split over {world} ranks")
-    hl, il = heads // world * hd, inter // world
-    a0, m0 = rank * hl, rank * il
+    # Heads and MLP columns over gcd(n, world) groups of ranks (rank r in group r % g); the
+    # row-parallel weights scaled by g / world, so the all-reduce of the group's duplicates sums
+    # to one tower's output.
+    gh, gm = split_groups(heads, world), split_groups(inter, world)
+    hl, il = heads // gh * hd, inter // gm
+    a0, m0 = (rank % gh) * hl, (rank % gm) * il
+    so, sd = gh / world, gm / world
 
     def cols(name: str, lo: int, n: int) -> Any:
         return lin(name)[:, lo : lo + n]
@@ -279,25 +321,46 @@ def load_vision(
                 "w_q": cols(q + "self_attn.q_proj.linear.weight", a0, hl),
                 "w_k": cols(q + "self_attn.k_proj.linear.weight", a0, hl),
                 "w_v": cols(q + "self_attn.v_proj.linear.weight", a0, hl),
-                "w_o": rows(q + "self_attn.o_proj.linear.weight", a0, hl),
+                "w_o": rows(q + "self_attn.o_proj.linear.weight", a0, hl) * so,
                 "q_norm": get(q + "self_attn.q_norm.weight"),
                 "k_norm": get(q + "self_attn.k_norm.weight"),
                 "ln_post_attn": get(q + "post_attention_layernorm.weight"),
                 "ln_pre_ff": get(q + "pre_feedforward_layernorm.weight"),
                 "w_gate": cols(q + "mlp.gate_proj.linear.weight", m0, il),
                 "w_up": cols(q + "mlp.up_proj.linear.weight", m0, il),
-                "w_down": rows(q + "mlp.down_proj.linear.weight", m0, il),
+                "w_down": rows(q + "mlp.down_proj.linear.weight", m0, il) * sd,
                 "ln_post_ff": get(q + "post_feedforward_layernorm.weight"),
             }
         )
+        if getattr(vision_config, "use_clipped_linears", False):
+            for c, mod in zip(CLIP_NAMES, _CLIPPED, strict=True):
+                b = q + mod + "."
+                layers[-1][c] = torch.stack(
+                    [
+                        get(b + x).reshape(())
+                        for x in ("input_min", "input_max", "output_min", "output_max")
+                    ]
+                )
     if getattr(vision_config, "standardize", False):
         w["std_bias"], w["std_scale"] = get(p + "std_bias"), get(p + "std_scale")
     else:  # no standardization: the identity
         w["std_bias"] = torch.zeros(w["w_proj"].shape[0])
         w["std_scale"] = torch.ones(w["w_proj"].shape[0])
-    if getattr(vision_config, "use_clipped_linears", False):
-        raise NotImplementedError("a vision tower with clipped linears")
+    w["heads"] = heads // gh  # this rank's heads (an int, not a tensor)
     # In the model's dtype, as transformers loads the buffers (it reads them back with .float()).
-    out = {k: v.to(dtype).contiguous().to(dev) for k, v in w.items()}
+    out = {k: v if isinstance(v, int) else v.to(dtype).contiguous().to(dev) for k, v in w.items()}
+    # The clip bounds too (the checkpoint stores them in bf16, as transformers loads them).
     out["layers"] = [{k: v.to(dtype).contiguous().to(dev) for k, v in lw.items()} for lw in layers]
+    out["kind"] = "tower"
     return out
+
+
+_CLIPPED = (
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.o_proj",
+    "mlp.gate_proj",
+    "mlp.up_proj",
+    "mlp.down_proj",
+)

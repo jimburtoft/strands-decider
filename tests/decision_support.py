@@ -65,7 +65,7 @@ def _tokenizer():
     return tok
 
 
-def _model(kind: str, vocab: int, text: dict):
+def _model(kind: str, vocab: int, text: dict, vision_overrides: dict | None = None):
     text = {"vocab_size": vocab, **_TEXT, **text}
     if kind == UNIFIED:
         if not hasattr(transformers, "Gemma4UnifiedForConditionalGeneration"):
@@ -91,12 +91,15 @@ def _model(kind: str, vocab: int, text: dict):
         }
     )
     vision = transformers.Gemma4VisionConfig(
-        hidden_size=32,
-        intermediate_size=64,
-        num_hidden_layers=1,
-        num_attention_heads=2,
-        num_key_value_heads=2,
-        head_dim=16,
+        **{
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            **(vision_overrides or {}),
+        }
     )
     config = transformers.Gemma4Config(
         text_config=transformers.Gemma4TextConfig(
@@ -116,15 +119,16 @@ def model_checkpoint(
     decision: dict | None = None,
     processor: dict | None = None,
     text: dict | None = None,
+    vision: dict | None = None,
 ) -> Path:
-    """A tiny model checkpoint of `kind` at `path`; `decision`, `processor` and `text` override
-    fields of decision_config.json, of processor_config.json's image_processor, and of the
-    decoder's configuration."""
+    """A tiny model checkpoint of `kind` at `path`; `decision`, `processor`, `text` and `vision`
+    override fields of decision_config.json, of processor_config.json's image_processor, of the
+    decoder's configuration and of Gemma 4's vision tower's."""
     from safetensors.torch import save_file
 
     tok = _tokenizer()
     torch.manual_seed(0)
-    model = _model(kind, max(tok.get_vocab().values()) + 1, text or {}).to(torch.bfloat16)
+    model = _model(kind, max(tok.get_vocab().values()) + 1, text or {}, vision).to(torch.bfloat16)
     path.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(str(path))
     tok.save(str(path / "tokenizer.json"))
