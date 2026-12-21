@@ -458,6 +458,11 @@ class NeuronBackend:
                 f"largest joint bucket, {self.token_buckets[-1]} tokens"
             )
         self.pack_wait_s = float((opts or {}).get("pack_wait_ms", 0.0)) / 1e3
+        # Pack only when at least this many requests are queued (STRANDS_NEURON_PACK_MIN_QUEUE,
+        # default 2: any two). With a deeper queue a pass's extra tokens are paid for by requests
+        # that would otherwise wait; with a shallow one a single request runs alone in its own,
+        # smaller bucket.
+        self.pack_min_queue = max(2, int((opts or {}).get("pack_min_queue", 2)))
         self._queue: list[_Waiting] = []
         self._queued = threading.Condition()
         self._packer: threading.Thread | None = None
@@ -553,6 +558,7 @@ class NeuronBackend:
                 "max_requests_per_pass": self.max_requests_per_pass,
                 "max_tokens": self.pack_max_tokens,
                 "wait_ms": self.pack_wait_s * 1e3,
+                "min_queue": self.pack_min_queue,
                 **self.pack_stats,
             },
         }
@@ -682,11 +688,16 @@ class NeuronBackend:
                     break
                 self._queued.wait(left)
             sizes = [(w.tokens, len(w.questions)) for w in self._queue]
-            n = len(
-                pass_groups(
-                    sizes, self.max_requests_per_pass, self.pack_max_tokens, self.row_buckets[-1]
-                )[0]
-            )
+            n = 1
+            if len(self._queue) >= getattr(self, "pack_min_queue", 2):
+                n = len(
+                    pass_groups(
+                        sizes,
+                        self.max_requests_per_pass,
+                        self.pack_max_tokens,
+                        self.row_buckets[-1],
+                    )[0]
+                )
             take, self._queue = self._queue[:n], self._queue[n:]
             return take
 
@@ -941,6 +952,8 @@ def load_backend(
         opts["pack_max_tokens"] = int(v)
     if v := os.environ.get("STRANDS_NEURON_PACK_WAIT_MS"):
         opts["pack_wait_ms"] = float(v)
+    if v := os.environ.get("STRANDS_NEURON_PACK_MIN_QUEUE"):
+        opts["pack_min_queue"] = int(v)
     env: dict[str, str] = {}
     if v := os.environ.get("STRANDS_NEURON_CORES"):  # such as 16-31: rank r takes the r-th
         env["NEURON_RT_VISIBLE_CORES"] = v
