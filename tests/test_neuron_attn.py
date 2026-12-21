@@ -84,13 +84,34 @@ def test_reference_is_attend_under_the_mask() -> None:
     assert np.abs(got - want.numpy()).max() < 2e-2
 
 
+def test_tile_split_tables_give_every_core_the_same_trip_counts() -> None:
+    """With the query tiles over 2 cores, tile i of core 0 and tile i of core 1 loop over the
+    same key tiles (the union), and each row still sees only its own ranges."""
+    from strands_decider.backends.neuron_attn_nki import attn_tables
+
+    spans = [(0, 30, 900), (30, 700, 930), (700, 705, 1600)]
+    rows1, t1 = attn_tables(705, 900, spans)
+    rows2, t2 = attn_tables(705, 900, spans, tile_multiple=2)
+    assert rows2.shape[0] % 256 == 0
+    np.testing.assert_array_equal(rows2[: rows1.shape[0]], rows1)
+    per = t2.shape[1] // 4
+    for i in range(per):
+        a, b = i, per + i
+        assert tuple(t2[0, 2 * a : 2 * a + 2]) == tuple(t2[0, 2 * b : 2 * b + 2])
+    for j in range(t1.shape[1] // 2):
+        lo, hi = t1[0, 2 * j], t1[0, 2 * j + 1]
+        if hi > lo:
+            assert t2[0, 2 * j] <= lo and t2[0, 2 * j + 1] >= hi
+
+
 @pytest.mark.neuron
 @pytest.mark.parametrize("joint", [True, False])
-@pytest.mark.parametrize(("d", "ql", "kvl"), [(256, 4, 2), (512, 2, 1)])
+@pytest.mark.parametrize(("d", "ql", "kvl"), [(256, 4, 2), (512, 2, 1), (256, 1, 1), (512, 1, 1)])
 def test_kernel_matches_reference_on_a_neuroncore(joint: bool, d: int, ql: int, kvl: int) -> None:
     """The kernel under torch.compile on one NeuronCore, against the numpy reference, on a packing
     with a 1-token and a 600-token question (a question across key tiles) and padding; joint, or
-    the split pass's question rows after a 1,024-token state bucket."""
+    the split pass's question rows after a 1,024-token state bucket. One query head (the 12B at
+    TP16, E2B and E4B at TP8): at LNC=2 the query tiles split over the physical cores."""
     from neuron_support import NEURON
 
     if not NEURON:
@@ -103,13 +124,11 @@ def test_kernel_matches_reference_on_a_neuroncore(joint: bool, d: int, ql: int, 
     )
     from strands_decider.backends.neuron_moe_nki import lnc
 
-    if ql % lnc():
-        pytest.skip("the kernel splits the query heads over the logical core's physical cores")
     _kernel()
     state, qs = _layouts()
     b = pack_joint(state, qs, pad_id=0) if joint else pack(state, qs, pad_id=0)
     sb = int(b["state_bucket"])
-    rows, tiles, s = batch_tables(b["qid"], sb, b["state_valid"])
+    rows, tiles, s = batch_tables(b["qid"], sb, b["state_valid"], lnc() if ql % lnc() else 1)
     t = sb + len(b["qid"])
     g = torch.Generator().manual_seed(2)
     q = torch.randn(t, ql, d, generator=g).bfloat16()
