@@ -315,8 +315,9 @@ def test_a_rank_takes_the_tile_split_threshold_only_with_one_head(
     [
         ("google/gemma-4-26B-A4B-it", True),
         ("google/gemma-4-31B-it", True),
-        ("google/gemma-4-E2B-it", False),
-        ("google/gemma-4-12B-it", False),
+        ("google/gemma-4-E2B-it", True),
+        ("google/gemma-4-12B-it", True),
+        ("example/unmeasured", False),
     ],
 )
 def test_measured_defaults_follow_the_base_model(tmp_path, base, on) -> None:
