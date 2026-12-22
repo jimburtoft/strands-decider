@@ -136,7 +136,11 @@ same bounds.
 
 | Checkpoint | NeuronCores | Typed Decisions request, p50 | One question at 4K / 32K tokens | Conformance |
 | --- | --- | --- | --- | --- |
+| `StrandsAgents/strands-decider-E2B-gemma4-v2-2611` | 8 | 13.1 ms (about 1K tokens, five questions) | 29 ms / 407 ms | Golden vectors up to 32K tokens: 1,227 questions, top-1 0.998, mean \|dp\| 0.003. Typed Decisions against a float32 CPU run (no published predictions): 2,000 decisions, top-1 0.995, mean \|dp\| 0.004, accuracy 0.693 (CPU 0.693). JevBench: 203 of 231 (87.9; published 87.4). |
+| `StrandsAgents/strands-decider-E4B-gemma4-v2-2611` | 8 | 22.1 ms (about 1K tokens, five questions) | 67 ms / 920 ms | Golden vectors up to 32K tokens: 1,227 questions, top-1 0.998, mean \|dp\| 0.002. Typed Decisions against a float32 CPU run (no published predictions): 2,000 decisions, top-1 0.997, mean \|dp\| 0.003, accuracy 0.742 (CPU 0.743). JevBench: 204 of 231 (88.3; published 88.3). |
 | `StrandsAgents/strands-decider-26B-A4B-gemma4-v2-2611` | 64 | 33.4 ms (about 1K tokens, five questions) | 114 ms / 1.17 s | Golden vectors up to 32K tokens: 1,227 questions, top-1 0.991, mean \|dp\| 0.009. Typed Decisions against a float32 CPU run of the transformers backend (the checkpoint publishes no predictions): 2,000 decisions, top-1 0.986, mean \|dp\| 0.012, accuracy 0.754 (CPU run 0.757). JevBench: 214 of 231 (92.6; published 92.6). |
+| `StrandsAgents/strands-decider-12B-gemma4-v2-2611` | 16 | 40.6 ms (about 1K tokens, five questions) | 135 ms / 1.6 s | Golden vectors up to 32K tokens: 1,227 questions, top-1 0.992, mean \|dp\| 0.004. Typed Decisions against a float32 CPU run of the transformers backend (the checkpoint publishes no predictions): 2,000 decisions, top-1 0.991, mean \|dp\| 0.007, accuracy 0.740 (CPU run 0.739). JevBench: 212 of 231 (91.8; published 92.2). |
+| `StrandsAgents/strands-decider-31B-gemma4-v2-2611` | 16 | 69.7 ms (about 1K tokens, five questions) | 289 ms / 3.3 s | Golden vectors up to 32K tokens: 1,227 questions, top-1 0.998, mean \|dp\| 0.003. Typed Decisions against the published predictions: 2,000 decisions, top-1 0.994, mean \|dp\| 0.005, accuracy 0.763 (published 0.761). JevBench: 215 of 231 (93.1; published 93.1). |
 
 **Several copies per instance.** For throughput rather than single-request
 latency, run several servers on one instance, each on its own NeuronCores
@@ -148,6 +152,15 @@ picks the vCPUs), each with its own collectives root port on 127.0.0.1, and
 per copy. More, smaller copies usually do more work per instance, even though
 each request takes longer. Let one server compile a layout's shapes before
 starting the others: copies compiling at once share the host's CPUs.
+
+For throughput, run the E2B and the E4B as 16 copies of 4 NeuronCores, which
+serve more requests per instance than 8 copies of 8. Measured on a `trn2.48xlarge` with the 231 JevBench requests, one
+in flight per copy, with Neuron SDK 2.34.0:
+
+| Checkpoint | Copies x NeuronCores | One question: requests per second, p50 / p95 | 30 questions about one state: requests per second, p50 / p95 |
+| --- | --- | --- | --- |
+| E2B | 16 x 4 | 939, 13 / 36 ms | 225, 46 / 208 ms |
+| E4B | 16 x 4 | 577, 18 / 69 ms | 109, 96 / 421 ms |
 
 The 26B-A4B was measured on a `trn2.48xlarge` with the 231 JevBench requests,
 one in flight per copy (the last two rows with Neuron SDK 2.34.0, the others
@@ -171,6 +184,17 @@ later servers reuse them from the compile cache (keep `NKI_ENABLE_TRACE_CACHE` a
 `1`). For many-question traffic, 8 x 8 with routed experts and fine buckets keeps the median
 30-question request near 200 ms; 16 x 4 serves the most requests per instance, at about 320 ms.
 `STRANDS_NEURON_BUCKETS=fine` adds about 11 compiled graphs for this traffic.
+The 12B and the 31B serve more requests per instance as smaller copies than
+their checked layout. Measured on a `trn2.48xlarge` with the 231 JevBench
+requests, one in flight per copy, with Neuron SDK 2.34.0:
+
+| Checkpoint | Copies x NeuronCores | Options | One question: requests per second, p50 / p95 | 30 questions about one state: requests per second, p50 / p95 |
+| --- | --- | --- | --- | --- |
+| 12B | 32 x 2 | `STRANDS_NEURON_BUCKETS=fine`, `STRANDS_NEURON_MLP_KERNEL=1` | 248, 58 / 443 ms | 37, 634 / 2097 ms |
+| 31B | 16 x 4 | `STRANDS_NEURON_MLP_KERNEL=1` | 89, 100 / 584 ms | 13, 846 / 2731 ms |
+
+The 31B runs out of device memory at 4 NeuronCores per copy with
+`STRANDS_NEURON_BUCKETS=fine`, so it keeps the default buckets.
 
 With the routed-experts kernel's static first chunk, three layers per graph,
 the host BLAS cap and LNC=1, on Neuron SDK 2.34.0 (DLAMI torch-neuronx venv,
@@ -214,14 +238,14 @@ CKPT=StrandsAgents/strands-decider-26B-A4B-gemma4-v2-2611 CORES=8 COPIES=16 OUT=
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `STRANDS_NEURON_TP` | `16`; `64` for a mixture of experts | NeuronCores (and worker processes) the model is split over. |
+| `STRANDS_NEURON_TP` | `64` for a mixture of experts; else `8` for checkpoints up to 18 GB, else `16` | NeuronCores (and worker processes) the model is split over. |
 | `STRANDS_NEURON_CORES` | first `TP` cores | Which NeuronCores to use, such as `16-31`; sets `NEURON_RT_VISIBLE_CORES`. Lets several servers share an instance. |
 | `STRANDS_NEURON_WARM` | `default` | Shapes compiled at start-up: `default`, `none`, or `state:question tokens:questions,...`, such as `512:640:5`. |
 | `STRANDS_NEURON_EAGER` | `0` | `1` runs op by op without `torch.compile` (slow; for debugging). |
 | `STRANDS_NEURON_CC_OVERLAP` | `0` | `1` passes neuronx-cc's collective/compute overlap option: about 4% faster, but it fails to compile the graphs for states over 4,096 tokens. Use it only when prompts stay below that. Ignored when `NEURON_CC_FLAGS` is set. |
 | `STRANDS_NEURON_JOINT_MAX` | `4096` | Longest state, in tokens, packed jointly. Longer states use separate buckets and the NKI flash-attention kernel. |
 | `STRANDS_NEURON_NKI_STATE` | `1` | NKI Library `attention_cte` for the state block of long prompts. `0` uses plain PyTorch, which runs out of device memory past about 20K tokens. |
-| `STRANDS_NEURON_LAYERS_PER_GRAPH` | `6`; `3` for a mixture of experts on fewer than 16 NeuronCores | Decoder layers per compiled graph for joint buckets. For the 26B-A4B, 3 is faster on one device (30 questions +7.5 % over 6 at LNC=2 TP4) and 6 from 16 NeuronCores: at its default 1 x 64 (LNC=2, routed 768, NKI joint from 4,352 tokens, default buckets, two runs) JevBench one question 29.1-29.2 vs 27.0 requests per second, 30 questions 6.76 vs 6.50, Typed Decisions at 8 clients 36.1-36.2 vs 34.3; at 1 x 16 24.3-24.7 vs 23.6-23.8, 5.66-5.68 vs 5.54-5.55, 32.3-32.5 vs 31.1-31.2. |
+| `STRANDS_NEURON_LAYERS_PER_GRAPH` | `6`; `3` for a mixture of experts on fewer than 16 NeuronCores; with KV-shared layers, all the others | Decoder layers per compiled graph for joint buckets. For the 26B-A4B, 3 is faster on one device (30 questions +7.5 % over 6 at LNC=2 TP4) and 6 from 16 NeuronCores: at its default 1 x 64 (LNC=2, routed 768, NKI joint from 4,352 tokens, default buckets, two runs) JevBench one question 29.1-29.2 vs 27.0 requests per second, 30 questions 6.76 vs 6.50, Typed Decisions at 8 clients 36.1-36.2 vs 34.3; at 1 x 16 24.3-24.7 vs 23.6-23.8, 5.66-5.68 vs 5.54-5.55, 32.3-32.5 vs 31.1-31.2. |
 | `STRANDS_NEURON_THREADS` | `4` | PyTorch intra-op threads per worker process. Use `1` when several copies share an instance: each worker keeps a vCPU busy while it serves. |
 | `STRANDS_NEURON_PORT` | unused | Ignored, kept so that existing commands still run. The workers' process group meets through a file in a private temporary directory and opens no TCP port. |
 | `STRANDS_NEURON_BUCKETS` | `default` | `fine`: joint-packing buckets in 256-token steps from 2,048 to 8,192 tokens and 1,024-token steps up to 16,384 (default: 256-token steps from 2,048 to 4,096, then coarser; both 128-token steps below 2,048), for less padding on many-question prompts at the cost of more compiled graphs. |
