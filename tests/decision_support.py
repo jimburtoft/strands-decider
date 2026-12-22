@@ -140,7 +140,11 @@ def model_checkpoint(
         **(processor or {}),
     }
     (path / "processor_config.json").write_text(json.dumps({"image_processor": image_processor}))
-    config = decision_config_fixture() | {"temperature": 1.7} | (decision or {})
+    config = decision_config_fixture() | {"temperature": 1.7}
+    # A base model none of the Neuron backend's measured defaults name (neuron.MEASURED): the
+    # tests set those features themselves.
+    config["provenance"] = {**config["provenance"], "base_model": "example/tiny-gemma4"}
+    config |= decision or {}
     (path / "decision_config.json").write_text(json.dumps(config))
     # Large enough that the soft-cap and the bf16 rounding both matter.
     g = torch.Generator().manual_seed(0)
