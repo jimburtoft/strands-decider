@@ -1457,6 +1457,32 @@ def join_group(rank: int, world: int, store: str, backend: str = "neuron") -> No
     )
 
 
+# glibc's mallopt parameters (malloc.h).
+_M_TRIM_THRESHOLD, _M_MMAP_THRESHOLD = -1, -3
+
+
+def _host_malloc(mmap_threshold: int) -> None:
+    """Fixes glibc's mmap threshold (and its trim threshold) at `mmap_threshold` bytes before the
+    Neuron runtime loads; 0 leaves glibc's defaults. At each graph's first run the runtime builds
+    that graph's DMA descriptor rings and collective contexts: many large allocations, kept for
+    the process's life or freed after the load. glibc's threshold starts at 128 KiB but rises with
+    each large block freed (up to 32 MiB); past that, these come from the heap, where their pages
+    become resident and what the load frees isn't returned. Below a fixed threshold they are
+    separate mappings: pages never written take no memory, and a freed block goes back at once.
+    E4B, 4 cores, LNC=2: 17.9 -> 8.2 GB per rank after JevBench 1 and 30 questions and Typed
+    Decisions, requests per second unchanged (jemalloc measured the same)."""
+    if mmap_threshold <= 0:
+        return
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL("libc.so.6")
+        libc.mallopt(_M_MMAP_THRESHOLD, int(mmap_threshold))
+        libc.mallopt(_M_TRIM_THRESHOLD, int(mmap_threshold))
+    except (OSError, AttributeError):  # not glibc
+        pass
+
+
 def worker_main(
     rank: int, world: int, store: str, path: str, opts: dict[str, Any], conn: Any
 ) -> None:
@@ -1474,6 +1500,7 @@ def worker_main(
     )
     for k, v in (opts.get("env") or {}).items():
         os.environ[k] = str(v)
+    _host_malloc(int(opts.get("mmap_threshold", 0)))
     try:
         import torch
 

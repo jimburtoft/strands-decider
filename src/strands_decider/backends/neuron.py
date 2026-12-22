@@ -51,6 +51,10 @@ STATE_BUCKETS = (
 QUESTION_BUCKETS = (64, 128, 256, 384, 512, 640, 768, 1024, 1536, 2048, 3072, 4096)
 ROW_BUCKETS = (8, 32, 128)
 _DEFAULT_TP = 16
+# glibc's mmap threshold in each rank (STRANDS_NEURON_MMAP_THRESHOLD; neuron_model._host_malloc).
+# E4B, 4 cores, LNC=2, packing off, JevBench 1 then 30 questions then Typed Decisions: 17.9 GB of
+# host memory per rank with glibc's default, 8.2 GB with this; requests per second unchanged.
+MMAP_THRESHOLD = 1 << 20
 CC_FLAGS = "--tensorizer-options='--enable-ccop-compute-overlap --cc-pipeline-tiling-factor=2'"
 
 
@@ -971,6 +975,9 @@ def load_backend(
         opts["mlp_kernel"] = True
     if v := os.environ.get("STRANDS_NEURON_MLP_KERNEL_MIN"):
         opts["mlp_kernel_min"] = int(v)
+    # Each rank's glibc mmap threshold (neuron_model._host_malloc): 1 MiB unless set; 0 leaves
+    # glibc's default.
+    opts["mmap_threshold"] = int(os.environ.get("STRANDS_NEURON_MMAP_THRESHOLD", MMAP_THRESHOLD))
     if v := os.environ.get("STRANDS_NEURON_THREADS"):
         opts["threads"] = int(v)
     if v := os.environ.get("STRANDS_NEURON_HOST_BLAS_THREADS"):
