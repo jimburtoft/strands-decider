@@ -1536,6 +1536,9 @@ def worker_main(
             import signal
 
             signal.signal(signal.SIGUSR1, lambda *_: r.memlog.census("sigusr1", deep=True))
+            from .neuron_memlog import attribute
+
+            signal.signal(signal.SIGUSR2, lambda *_: attribute(r.memlog))
         conn.send(("ready", rank))
     except Exception:
         conn.send(("error", rank, traceback.format_exc()))

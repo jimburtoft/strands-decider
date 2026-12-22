@@ -179,3 +179,41 @@ class MemLog:
             rec["tracemalloc_error"] = repr(e)
         with open(self.path, "a") as f:
             f.write(json.dumps(rec) + "\n")
+
+
+def attribute(log: MemLog) -> None:
+    """Steps that each free one candidate, with the resident memory after each (SIGUSR2): the
+    compilation cache's in-memory NEFFs, glibc's free arena memory (malloc_trim), Python's
+    objects (gc)."""
+    if not log.on:
+        return
+    import ctypes
+    import gc
+
+    import torch_neuronx
+
+    c = torch_neuronx._C  # noqa: SLF001
+    try:
+        st = dict(c._get_compilation_cache_stats())  # noqa: SLF001
+        ent = list(c._get_compilation_cache_entries())  # noqa: SLF001
+        log.event(
+            "attr:stats",
+            cc_entries=st.get("total_entries"),
+            cc_mb=round(st.get("memory_usage_bytes", 0) / 2**20, 1),
+            cc_neff_mb=round(sum(e["neff_size_bytes"] for e in ent) / 2**20, 1),
+            malloc=mallinfo(),
+        )
+    except Exception as e:
+        log.event("attr:stats_error", error=repr(e))
+    libc = ctypes.CDLL("libc.so.6")
+    libc.malloc_trim(0)
+    log.event("attr:malloc_trim", malloc=mallinfo())
+    gc.collect()
+    libc.malloc_trim(0)
+    log.event("attr:gc", malloc=mallinfo())
+    try:
+        c._clear_compilation_memory_cache()  # noqa: SLF001
+        libc.malloc_trim(0)
+        log.event("attr:clear_compilation_memory_cache", malloc=mallinfo())
+    except Exception as e:
+        log.event("attr:clear_error", error=repr(e))
