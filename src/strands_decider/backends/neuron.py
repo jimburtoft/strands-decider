@@ -59,7 +59,7 @@ CC_FLAGS = "--tensorizer-options='--enable-ccop-compute-overlap --cc-pipeline-ti
 # checkpoint gets the old behaviour unless its variable turns the feature on.
 MEASURED: dict[str, tuple[str, ...]] = {
     "nki_joint": ("google/gemma-4-26B-A4B-it", "google/gemma-4-31B-it"),
-    "packing": ("google/gemma-4-26B-A4B-it",),
+    "packing": ("google/gemma-4-26B-A4B-it", "google/gemma-4-31B-it"),
 }
 CLOSED = "the Neuron backend is closed"
 
@@ -69,6 +69,13 @@ CLOSED = "the Neuron backend is closed"
 # 3,072 at LNC=2) measured worse than PyTorch's attention on the passes just above it. Empty here:
 # the checkpoints that need it come with their ports.
 NKI_JOINT_MIN: dict[str, int] = {}
+
+
+# The packed pass's token budget (STRANDS_NEURON_PACK_MAX_TOKENS) where 4,096 measured worse
+# than 2,048: a dense model whose pass time grows quickly with tokens (the 31B on one device lost
+# 6-20 % on Typed Decisions at 8 clients packing into 4,096-token buckets; at 2,048 it is
+# neutral or better at every layout measured).
+PACK_MAX_TOKENS: dict[str, int] = {"google/gemma-4-31B-it": 2048}
 
 
 def base_model(path: str) -> str | None:
@@ -891,14 +898,16 @@ def load_backend(
     if os.environ.get("STRANDS_NEURON_BUCKETS", "default") == "fine":
         opts["fine_buckets"] = True
     # Cross-request packing, on by default for the checkpoints it was measured on (MEASURED): up
-    # to 8 queued requests (4,096 tokens together) share a device pass, taking what is queued (no
-    # wait). One trn2 device, 26B-A4B, JevBench 1 q at 8 closed-loop clients: +49 % (LNC=1 TP8),
-    # +51 % (LNC=2 TP4); Typed +43 %; 1-2 clients and 30-question requests unchanged.
-    # STRANDS_NEURON_MAX_REQUESTS_PER_PASS=1 turns it off, 8 on.
+    # to 8 queued requests (4,096 tokens together; the 31B 2,048, PACK_MAX_TOKENS) share a device
+    # pass, taking what is queued (no wait). One trn2 device, 26B-A4B, JevBench 1 q at 8
+    # closed-loop clients: +49 % (LNC=1 TP8), +51 % (LNC=2 TP4); Typed +43 %; 1-2 clients and
+    # 30-question requests unchanged. STRANDS_NEURON_MAX_REQUESTS_PER_PASS=1 turns it off, 8 on.
     k = 8 if measured_default(path, "packing") else 1
     opts["max_requests_per_pass"] = int(os.environ.get("STRANDS_NEURON_MAX_REQUESTS_PER_PASS", k))
     if v := os.environ.get("STRANDS_NEURON_PACK_MAX_TOKENS"):
         opts["pack_max_tokens"] = int(v)
+    elif (base := base_model(path)) in PACK_MAX_TOKENS:
+        opts["pack_max_tokens"] = PACK_MAX_TOKENS[base]
     if v := os.environ.get("STRANDS_NEURON_PACK_WAIT_MS"):
         opts["pack_wait_ms"] = float(v)
     if v := os.environ.get("STRANDS_NEURON_PACK_MIN_QUEUE"):
