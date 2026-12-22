@@ -869,6 +869,10 @@ class Rank:
         import transformers
 
         self.world, self.rank, self.opts = world, rank, opts
+        from .neuron_memlog import MemLog
+
+        self.memlog = MemLog(rank)
+        self.memlog.event("rank_init")
         self.compiled = bool(opts.get("compile", True))
         self.q_chunk = int(opts.get("q_chunk", 4096))  # query rows per attention chunk
         config = transformers.AutoConfig.from_pretrained(path)
@@ -956,6 +960,7 @@ class Rank:
         # request 61.7 -> 72.5 ms at TP2, while a 3,684-token one is 658.7 -> 622.3 ms).
         self.mlp_kernel_min = int(opts.get("mlp_kernel_min", 2048))
         sh = Shards(path)
+        self.memlog.event("shards_open")
         bf16 = dtype
         # A mixture of experts (enable_moe_block): the experts split over the ranks.
         self.top_k = int(text.top_k_experts) if getattr(text, "enable_moe_block", False) else 0
@@ -1038,6 +1043,9 @@ class Rank:
             if self.top_k:
                 layer["e_ids"] = torch.arange(*ex, dtype=torch.float32).to(dev)
             self.layers.append({k: layer.get(k) for k in self.names})
+            if i in (0, len(self.layer_types) - 1):
+                self.memlog.event(f"layer{i}_on_device")
+        self.memlog.event("layers_on_device")
         vocab = text.vocab_size
         if vocab % world:
             raise ValueError(f"vocabulary {vocab} doesn't split over {world} ranks")
@@ -1086,11 +1094,18 @@ class Rank:
         for lt in ("sliding_attention", "full_attention"):
             c, s_ = rot(dummy, pos, lt)
             tabs[lt] = (c[0].contiguous().to(dev), s_[0].contiguous().to(dev))
+        self.memlog.event("tables_on_device")
         self.cos_s, self.sin_s = tabs["sliding_attention"]
         self.cos_f, self.sin_f = tabs["full_attention"]
 
         self._fns: dict[Any, Any] = {}
         self.compile_s: dict[str, float] = {}
+        del sh
+        import gc
+
+        gc.collect()
+        self.memlog.event("load_done")
+        self.memlog.census("load_done")
 
     # The graphs, one per (kind, bucket); static ints are bound in closures.
     def _fn(self, key: tuple[Any, ...]) -> Any:
@@ -1443,6 +1458,7 @@ class Rank:
             torch.neuron.synchronize()
         self.compile_s[name] = time.time() - t
         timings["compile:" + name] = self.compile_s[name]
+        self.memlog.event("first:" + name, s=round(self.compile_s[name], 2))
         return out
 
 
@@ -1511,7 +1527,15 @@ def worker_main(
         if world > 1:
             join_group(rank, world, store)
         torch.set_grad_enabled(False)
+        if os.environ.get("STRANDS_NEURON_TRACEMALLOC") == "1":
+            import tracemalloc
+
+            tracemalloc.start(1)
         r = Rank(path, world, rank, opts)
+        if r.memlog.on:
+            import signal
+
+            signal.signal(signal.SIGUSR1, lambda *_: r.memlog.census("sigusr1", deep=True))
         conn.send(("ready", rank))
     except Exception:
         conn.send(("error", rank, traceback.format_exc()))
