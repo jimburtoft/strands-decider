@@ -181,10 +181,25 @@ class MemLog:
             f.write(json.dumps(rec) + "\n")
 
 
+def _jemalloc_dump(tag: str) -> str:
+    """jemalloc's heap profile (when preloaded with prof:true): mallctl("prof.dump")."""
+    import ctypes
+
+    try:
+        lib = ctypes.CDLL(None)
+        fn = lib.mallctl
+    except (OSError, AttributeError):
+        return "no jemalloc"
+    path = os.path.join(os.environ.get("STRANDS_NEURON_MEMLOG", "/tmp"), f"jeprof_{os.getpid()}_{tag}.heap")
+    p = ctypes.c_char_p(path.encode())
+    rc = fn(b"prof.dump", None, None, ctypes.byref(p), ctypes.sizeof(p))
+    return f"rc={rc} {path}"
+
+
 def attribute(log: MemLog) -> None:
-    """Steps that each free one candidate, with the resident memory after each (SIGUSR2): the
-    compilation cache's in-memory NEFFs, glibc's free arena memory (malloc_trim), Python's
-    objects (gc)."""
+    """Steps that each release one candidate, with the resident memory after each (SIGUSR2):
+    glibc's free memory (malloc_trim); each lowering's live StableHLO module, FX graph and HLO
+    bytes (the backend's closures keep them); the compilation cache's in-memory NEFFs."""
     if not log.on:
         return
     import ctypes
@@ -194,6 +209,19 @@ def attribute(log: MemLog) -> None:
 
     c = torch_neuronx._C  # noqa: SLF001
     try:
+        libc = ctypes.CDLL("libc.so.6")
+        trim = libc.malloc_trim
+    except (OSError, AttributeError):
+        trim = None
+
+    def settle(what: str, **kw: Any) -> None:
+        gc.collect()
+        if trim is not None:
+            trim(0)
+        log.event(what, malloc=mallinfo(), **kw)
+
+    log.event("attr:jemalloc_before", dump=_jemalloc_dump("before"))
+    try:
         st = dict(c._get_compilation_cache_stats())  # noqa: SLF001
         ent = list(c._get_compilation_cache_entries())  # noqa: SLF001
         log.event(
@@ -201,19 +229,56 @@ def attribute(log: MemLog) -> None:
             cc_entries=st.get("total_entries"),
             cc_mb=round(st.get("memory_usage_bytes", 0) / 2**20, 1),
             cc_neff_mb=round(sum(e["neff_size_bytes"] for e in ent) / 2**20, 1),
-            malloc=mallinfo(),
         )
     except Exception as e:
         log.event("attr:stats_error", error=repr(e))
-    libc = ctypes.CDLL("libc.so.6")
-    libc.malloc_trim(0)
-    log.event("attr:malloc_trim", malloc=mallinfo())
-    gc.collect()
-    libc.malloc_trim(0)
-    log.event("attr:gc", malloc=mallinfo())
+    settle("attr:malloc_trim")
+    from torch_neuronx.neuron_dynamo_backend import backend as nb
+
+    lows = [o for o in gc.get_objects() if isinstance(o, nb._Lowering)]  # noqa: SLF001
+    try:
+        from torch_neuronx.neuron_dynamo_backend.cache_artifact import NeuronOutputCode
+
+        codes = [o for o in gc.get_objects() if isinstance(o, NeuronOutputCode)]
+    except Exception:
+        codes = []
+    hlo = 0
+    for o in codes:
+        for k in ("hlo_bytes", "_hlo_bytes"):
+            v = getattr(o, k, None)
+            if isinstance(v, (bytes, bytearray)):
+                hlo += len(v)
+    import torch.fx
+
+    gms = [o for o in gc.get_objects() if isinstance(o, torch.fx.GraphModule)]
+    log.event(
+        "attr:objects",
+        lowerings=len(lows),
+        output_codes=len(codes),
+        hlo_bytes_mb=round(hlo / 2**20, 1),
+        graph_modules=len(gms),
+        fx_nodes=sum(len(g.graph.nodes) for g in gms),
+        code_attrs=sorted(vars(codes[0]).keys()) if codes else [],
+    )
+    for o in lows:
+        o.stablehlo_mlir = None
+    settle("attr:drop_stablehlo_mlir")
+    for o in codes:
+        for k in ("hlo_bytes", "_hlo_bytes"):
+            if isinstance(getattr(o, k, None), (bytes, bytearray)):
+                setattr(o, k, b"")
+    settle("attr:drop_hlo_bytes")
+    for o in lows:
+        o.gm = None
+    del gms
+    settle("attr:drop_lowering_gm")
     try:
         c._clear_compilation_memory_cache()  # noqa: SLF001
-        libc.malloc_trim(0)
-        log.event("attr:clear_compilation_memory_cache", malloc=mallinfo())
+        settle("attr:clear_compilation_memory_cache")
     except Exception as e:
         log.event("attr:clear_error", error=repr(e))
+    import torch
+
+    torch._dynamo.reset()  # noqa: SLF001
+    settle("attr:dynamo_reset")
+    log.event("attr:jemalloc_after", dump=_jemalloc_dump("after"))
