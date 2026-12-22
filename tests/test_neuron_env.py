@@ -375,6 +375,35 @@ def test_packing_is_off_by_default_for_unmeasured_checkpoints(monkeypatch) -> No
     assert neuron.load_backend("unused", compile=False).opts["max_requests_per_pass"] == 8
 
 
+@pytest.mark.parametrize(
+    ("base", "env", "want"),
+    [
+        ("google/gemma-4-31B-it", {}, 2048),
+        ("google/gemma-4-31B-it", {"STRANDS_NEURON_PACK_MAX_TOKENS": "4096"}, 4096),
+        ("google/gemma-4-26B-A4B-it", {}, None),
+    ],
+)
+def test_the_pack_budget_follows_the_base_model(tmp_path, monkeypatch, base, env, want) -> None:
+    """The 31B packs into 2,048-token passes by default (neuron.PACK_MAX_TOKENS); the variable
+    wins, and other checkpoints keep the backend's own 4,096."""
+    import json
+
+    from core_support import decision_config_fixture
+
+    config = decision_config_fixture()
+    config["provenance"] = {**config["provenance"], "base_model": base}
+    (tmp_path / "decision_config.json").write_text(json.dumps(config))
+    monkeypatch.setattr(neuron, "NeuronBackend", _Stub)
+    monkeypatch.setenv("STRANDS_NEURON_TP", "2")
+    monkeypatch.delenv("STRANDS_NEURON_PACK_MAX_TOKENS", raising=False)
+    monkeypatch.delenv("STRANDS_NEURON_MAX_REQUESTS_PER_PASS", raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    opts = neuron.load_backend(str(tmp_path), compile=False).opts
+    assert opts["max_requests_per_pass"] == 8
+    assert opts.get("pack_max_tokens") == want
+
+
 @pytest.mark.parametrize("tokens", [0, 99999])
 def test_pack_max_tokens_must_fit_the_largest_joint_bucket(tmp_path, tokens) -> None:
     """STRANDS_NEURON_PACK_MAX_TOKENS past the largest joint bucket (or not positive) is refused
