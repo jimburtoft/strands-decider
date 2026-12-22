@@ -208,8 +208,9 @@ def test_the_nki_joint_threshold_follows_the_base_model(tmp_path, monkeypatch, e
     [
         ("google/gemma-4-26B-A4B-it", True),
         ("google/gemma-4-31B-it", True),
-        ("google/gemma-4-E2B-it", False),
-        ("google/gemma-4-12B-it", False),
+        ("google/gemma-4-E2B-it", True),
+        ("google/gemma-4-12B-it", True),
+        ("example/unmeasured", False),
     ],
 )
 def test_measured_defaults_follow_the_base_model(tmp_path, base, on) -> None:

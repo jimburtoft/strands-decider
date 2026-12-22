@@ -58,26 +58,32 @@ CC_FLAGS = "--tensorizer-options='--enable-ccop-compute-overlap --cc-pipeline-ti
 # decision_config.json names (provenance.base_model): each was A/B'd on these on trn2 and kept
 # where it measured neutral or better with conformance passing (docs/inference.md). Any other
 # checkpoint gets the old behaviour unless its variable turns the feature on.
+_26B, _31B = "google/gemma-4-26B-A4B-it", "google/gemma-4-31B-it"
+_E2B, _E4B, _12B = "google/gemma-4-E2B-it", "google/gemma-4-E4B-it", "google/gemma-4-12B-it"
 MEASURED: dict[str, tuple[str, ...]] = {
-    "nki_joint": ("google/gemma-4-26B-A4B-it", "google/gemma-4-31B-it"),
-    "packing": ("google/gemma-4-26B-A4B-it", "google/gemma-4-31B-it"),
-    "vision": ("google/gemma-4-26B-A4B-it", "google/gemma-4-31B-it"),
+    "nki_joint": (_26B, _31B, _E2B, _E4B, _12B),
+    "packing": (_26B, _31B, _E2B, _E4B, _12B),
+    "vision": (_26B, _31B, _E2B, _E4B, _12B),
 }
 CLOSED = "the Neuron backend is closed"
 
 
 # The smallest pass, in tokens, that takes NKI joint attention by default
 # (STRANDS_NEURON_NKI_JOINT_MIN), for checkpoints where the backend's own default (2,048 at LNC=1,
-# 3,072 at LNC=2) measured worse than PyTorch's attention on the passes just above it. Empty here:
-# the checkpoints that need it come with their ports.
-NKI_JOINT_MIN: dict[str, int] = {}
+# 3,072 at LNC=2) measured worse than PyTorch's attention on the passes just above it. E2B, E4B
+# and the 12B (one or two query heads per core): with the kernel from 3,072 tokens, packed Typed
+# Decisions at 8 clients lost 13-27 %; from 4,352 they are neutral and JevBench 30 questions gain
+# 9-22 % (docs/inference.md).
+NKI_JOINT_MIN: dict[str, int] = {_E2B: 4352, _E4B: 4352, _12B: 4352}
 
 
 # The packed pass's token budget (STRANDS_NEURON_PACK_MAX_TOKENS) where 4,096 measured worse
 # than 2,048: a dense model whose pass time grows quickly with tokens (the 31B on one device lost
 # 6-20 % on Typed Decisions at 8 clients packing into 4,096-token buckets; at 2,048 it is
 # neutral or better at every layout measured).
-PACK_MAX_TOKENS: dict[str, int] = {"google/gemma-4-31B-it": 2048}
+# The 12B at 4 cores the same: Typed Decisions at 8 clients 13.3 packed into 4,096 vs 14.1 off,
+# 14.4 at 2,048.
+PACK_MAX_TOKENS: dict[str, int] = {_31B: 2048, _12B: 2048}
 
 
 def base_model(path: str) -> str | None:
