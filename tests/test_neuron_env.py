@@ -479,3 +479,58 @@ def test_pack_max_tokens_must_fit_the_largest_joint_bucket(tmp_path, monkeypatch
         opts={"pack_max_tokens": tokens, "max_requests_per_pass": 1, "applies_readout": False},
     )
     b.close()
+
+
+@pytest.mark.parametrize(("value", "want"), [(None, 1 << 20), ("0", 0), ("131072", 131072)])
+def test_mmap_threshold_reaches_the_workers(monkeypatch, value, want) -> None:
+    monkeypatch.setattr(neuron, "NeuronBackend", _Stub)
+    monkeypatch.setenv("STRANDS_NEURON_TP", "2")
+    monkeypatch.setenv("STRANDS_NEURON_WARM", "none")
+    if value is None:
+        monkeypatch.delenv("STRANDS_NEURON_MMAP_THRESHOLD", raising=False)
+    else:
+        monkeypatch.setenv("STRANDS_NEURON_MMAP_THRESHOLD", value)
+    backend = neuron.load_backend("unused", compile=False)
+    assert backend.opts["mmap_threshold"] == want
+
+
+_MALLOC_PROBE = """
+import ctypes, sys
+
+class Info(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_size_t) for n in (
+        "arena", "ordblks", "smblks", "hblks", "hblkhd",
+        "usmblks", "fsmblks", "uordblks", "fordblks", "keepcost")]
+
+libc = ctypes.CDLL("libc.so.6")
+libc.mallinfo2.restype = Info
+libc.malloc.restype = ctypes.c_void_p
+libc.free.argtypes = [ctypes.c_void_p]
+if sys.argv[1] == "1":
+    from strands_decider.backends.neuron_model import _host_malloc
+    _host_malloc(1 << 20)
+libc.free(libc.malloc(16 << 20))  # glibc's own threshold rises to 16 MiB with this
+before = libc.mallinfo2().hblkhd
+p = libc.malloc(8 << 20)
+print(libc.mallinfo2().hblkhd - before)
+"""
+
+
+@pytest.mark.parametrize(("fixed", "mmapped"), [(False, False), (True, True)])
+def test_host_malloc_sends_large_blocks_to_mmap(fixed, mmapped) -> None:
+    """With the threshold fixed at 1 MiB, a freed 16 MiB block doesn't raise it and the next 8 MiB
+    allocation is its own mapping; with glibc's default it comes from the heap. In a fresh process
+    (an earlier test's free heap chunks would serve it first). glibc only."""
+    import platform
+    import subprocess
+    import sys
+
+    if platform.system() != "Linux" or platform.libc_ver()[0] != "glibc":
+        pytest.skip("glibc only")
+    out = subprocess.run(
+        [sys.executable, "-c", _MALLOC_PROBE, "1" if fixed else "0"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert (int(out) >= 8 << 20) is mmapped
