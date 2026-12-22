@@ -179,6 +179,31 @@ def test_host_blas_limit_caps_the_pool() -> None:
 
 
 @pytest.mark.parametrize(
+    ("env", "want"), [({}, 4352), ({"STRANDS_NEURON_NKI_JOINT_MIN": "1024"}, 1024)]
+)
+def test_the_nki_joint_threshold_follows_the_base_model(tmp_path, monkeypatch, env, want) -> None:
+    """A checkpoint in neuron.NKI_JOINT_MIN gets its threshold by default; the variable wins, and
+    other checkpoints keep the backend's own default (no option set)."""
+    import json
+
+    from core_support import decision_config_fixture
+
+    config = decision_config_fixture()
+    config["provenance"] = {**config["provenance"], "base_model": "example/base"}
+    (tmp_path / "decision_config.json").write_text(json.dumps(config))
+    monkeypatch.setattr(neuron, "NeuronBackend", _Stub)
+    monkeypatch.setattr(neuron, "NKI_JOINT_MIN", {"example/base": 4352})
+    monkeypatch.setenv("STRANDS_NEURON_TP", "2")
+    monkeypatch.delenv("STRANDS_NEURON_NKI_JOINT_MIN", raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    assert neuron.load_backend(str(tmp_path), compile=False).opts["nki_joint_min"] == want
+    monkeypatch.setattr(neuron, "NKI_JOINT_MIN", {})
+    if not env:
+        assert "nki_joint_min" not in neuron.load_backend(str(tmp_path), compile=False).opts
+
+
+@pytest.mark.parametrize(
     ("base", "on"),
     [
         ("google/gemma-4-26B-A4B-it", True),

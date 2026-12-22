@@ -61,15 +61,26 @@ MEASURED: dict[str, tuple[str, ...]] = {
 }
 
 
-def measured_default(path: str, feature: str) -> bool:
-    """Whether `feature` (a MEASURED key) is on by default for the checkpoint at `path`."""
+# The smallest pass, in tokens, that takes NKI joint attention by default
+# (STRANDS_NEURON_NKI_JOINT_MIN), for checkpoints where the backend's own default (2,048 at LNC=1,
+# 3,072 at LNC=2) measured worse than PyTorch's attention on the passes just above it. Empty here:
+# the checkpoints that need it come with their ports.
+NKI_JOINT_MIN: dict[str, int] = {}
+
+
+def base_model(path: str) -> str | None:
+    """The base model the checkpoint at `path` names in decision_config.json, or None."""
     from ..core import DecisionConfig
 
     try:
-        base = DecisionConfig.load(path).provenance.base_model
+        return DecisionConfig.load(path).provenance.base_model
     except (OSError, ValueError):
-        return False
-    return base in MEASURED.get(feature, ())
+        return None
+
+
+def measured_default(path: str, feature: str) -> bool:
+    """Whether `feature` (a MEASURED key) is on by default for the checkpoint at `path`."""
+    return base_model(path) in MEASURED.get(feature, ())
 
 
 def _bucket(n: int, ladder: Sequence[int]) -> int:
@@ -536,6 +547,8 @@ def load_backend(
         opts["nki_joint"] = v == "1"
     if v := os.environ.get("STRANDS_NEURON_NKI_JOINT_MIN"):
         opts["nki_joint_min"] = int(v)
+    elif (base := base_model(path)) in NKI_JOINT_MIN:
+        opts["nki_joint_min"] = NKI_JOINT_MIN[base]
     if v := os.environ.get("STRANDS_NEURON_LAYERS_PER_GRAPH"):
         opts["layers_per_graph"] = int(v)
     if os.environ.get("STRANDS_NEURON_MLP_KERNEL") == "1":
