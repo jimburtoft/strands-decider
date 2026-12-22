@@ -1532,7 +1532,7 @@ def worker_main(
 
             tracemalloc.start(1)
         r = Rank(path, world, rank, opts)
-        if r.memlog.on:
+        if os.environ.get("STRANDS_NEURON_MEMLOG"):  # every rank: an unhandled SIGUSR1 kills
             import signal
 
             signal.signal(signal.SIGUSR1, lambda *_: r.memlog.census("sigusr1", deep=True))
