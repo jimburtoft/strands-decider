@@ -511,3 +511,37 @@ def test_a_multi_pass_image_request_encodes_its_images_once(tmp_path, monkeypatc
         np.testing.assert_allclose(many, one, rtol=1e-5, atol=1e-5)
     finally:
         b.close()
+
+
+def test_patches_from_a_caller_equal_the_processors(tmp_path) -> None:
+    """forward_patches' inputs (a caller's (rows, cols, HWC patches), as Infinity sends them),
+    padded and positioned on the host, equal what Gemma 4's image processor gives _image_inputs."""
+    import transformers
+
+    from strands_decider.backends.neuron import NeuronBackend
+
+    path = model_checkpoint(tmp_path / "ckpt", GEMMA4_VISION)
+    rendered = render(
+        Request.model_validate(request([image_b64(64, 48, seed=1)])), load_tokenizer(path)
+    )
+    proc = transformers.Gemma4ImageProcessorPil.from_pretrained(str(path))
+    shim = type("S", (), {"image_processor": proc})()
+    want = NeuronBackend._image_inputs(shim, rendered.images)  # type: ignore[arg-type]
+    pos = want["positions"][0]
+    n = int((pos[:, 0] >= 0).sum())
+    rows, cols = int(pos[:n, 1].max()) + 1, int(pos[:n, 0].max()) + 1
+    seen: dict = {}
+
+    class _Probe(NeuronBackend):
+        def __init__(self):
+            self.image_processor = proc
+
+        def _forward_alone(self, state, questions, images=(), deadline=None, pixels=None):
+            seen.update(pixels=pixels, images=images)
+            return np.zeros((1, 1))
+
+    im = rendered.images[0]
+    _Probe().forward_patches([1], [[2]], [(im.start, rows, cols, want["pixels"][0][:n])])
+    np.testing.assert_array_equal(seen["pixels"]["positions"][0], pos)
+    np.testing.assert_array_equal(seen["pixels"]["pixels"][0], want["pixels"][0])
+    assert (seen["images"][0].start, seen["images"][0].tokens) == (im.start, im.tokens)
