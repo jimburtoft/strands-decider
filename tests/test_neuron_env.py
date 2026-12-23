@@ -243,6 +243,74 @@ def test_the_nki_joint_threshold_follows_the_base_model(tmp_path, monkeypatch, e
 
 
 @pytest.mark.parametrize(
+    ("base", "env", "want"),
+    [
+        ("google/gemma-4-26B-A4B-it", None, (None, 4352)),
+        ("google/gemma-4-31B-it", None, (None, 4352)),
+        ("google/gemma-4-E2B-it", None, (None, None)),
+        ("google/gemma-4-26B-A4B-it", "1024", (1024, None)),
+    ],
+)
+def test_the_tile_split_threshold_follows_the_base_model(tmp_path, monkeypatch, base, env, want):
+    """The 26B-A4B and the 31B (and their fine-tunes) start NKI joint attention at 4,352 tokens where
+    the kernel splits query tiles (one head per rank), and keep the default elsewhere; the
+    variable wins over both."""
+    import json
+
+    from core_support import decision_config_fixture
+
+    config = decision_config_fixture()
+    config["provenance"] = {**config["provenance"], "base_model": base}
+    (tmp_path / "decision_config.json").write_text(json.dumps(config))
+    monkeypatch.setattr(neuron, "NeuronBackend", _Stub)
+    monkeypatch.setenv("STRANDS_NEURON_TP", "2")
+    if env is None:
+        monkeypatch.delenv("STRANDS_NEURON_NKI_JOINT_MIN", raising=False)
+    else:
+        monkeypatch.setenv("STRANDS_NEURON_NKI_JOINT_MIN", env)
+    opts = neuron.load_backend(str(tmp_path), compile=False).opts
+    assert (opts.get("nki_joint_min"), opts.get("nki_joint_min_tile_split")) == want
+
+
+@pytest.mark.parametrize(("heads", "world", "want"), [(4, 4, 4352), (4, 2, 3072), (4, 1, 3072)])
+def test_a_rank_takes_the_tile_split_threshold_only_with_one_head(
+    tmp_path, monkeypatch, heads, world, want
+) -> None:
+    """At LNC=2 a rank with one query head (4 heads over 4 ranks) splits query tiles and takes
+    nki_joint_min_tile_split; with 2 or 4 heads it keeps the default (3,072)."""
+    pytest.importorskip("transformers")
+    from decision_support import GEMMA4_VISION, model_checkpoint
+
+    from strands_decider.backends.neuron_model import Rank
+
+    monkeypatch.setenv("NEURON_LOGICAL_NC_CONFIG", "2")
+    path = model_checkpoint(
+        tmp_path / "ckpt",
+        GEMMA4_VISION,
+        text={
+            "vocab_size": 262144,
+            "num_hidden_layers": 2,
+            "layer_types": ["sliding_attention", "full_attention"],
+            "num_attention_heads": heads,
+            "num_key_value_heads": 1,
+            "num_global_key_value_heads": 1,
+            "head_dim": 128,
+            "global_head_dim": 128,
+        },
+    )
+    import json
+
+    from safetensors import safe_open
+
+    with safe_open(str(path / "model.safetensors"), framework="pt") as f:
+        index = {"weight_map": dict.fromkeys(f.keys(), "model.safetensors")}
+    (path / "model.safetensors.index.json").write_text(json.dumps(index))
+    opts = {"device": "cpu", "dtype": "float32", "compile": False, "max_positions": 1024}
+    rank = Rank(str(path), world, 0, {**opts, "nki_joint_min_tile_split": 4352})
+    assert rank.nki_joint_min == want
+
+
+@pytest.mark.parametrize(
     ("base", "on"),
     [
         ("google/gemma-4-26B-A4B-it", True),

@@ -682,6 +682,10 @@ class Rank:
         )
         self.nki_tiles = _lnc() if any(s.q_local % _lnc() for s in self.shapes.values()) else 1
         self.nki_joint_min = int(opts.get("nki_joint_min", 2048 if _lnc() == 1 else 3072))
+        # A checkpoint's own threshold for the tile split (neuron.NKI_JOINT_MIN_TILE_SPLIT), where
+        # it measured differently from the layouts whose heads divide.
+        if self.nki_tiles > 1 and "nki_joint_min_tile_split" in opts:
+            self.nki_joint_min = int(opts["nki_joint_min_tile_split"])
         self.nki_passes = 0  # passes that took the NKI joint path (stats(), for the tests)
         if self.nki_joint:
             from .neuron_attn_nki import _kernel
