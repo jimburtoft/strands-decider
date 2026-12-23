@@ -125,7 +125,7 @@ def main() -> None:
             )
             tb = int(batch["question_bucket"])
             with backend._lock:  # noqa: SLF001
-                rows = backend._run_packed([reqs[j] for j in idx])  # noqa: SLF001
+                rows, _ = backend._run_packed([reqs[j] for j in idx])  # noqa: SLF001
                 for j, r in zip(idx, rows, strict=True):
                     packed_rows[j] = hidden(r)
                     one = pack_joint(*reqs[j], pad_id=backend.pad_id, token_buckets=(tb,))
