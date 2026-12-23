@@ -50,6 +50,19 @@ class DecisionBackend(Backend, Protocol):
         """What the health check reports of it: `backend`, `device` and `dtype` at least."""
         ...
 
+    @property
+    def default_concurrency(self) -> int:
+        """Requests the engine lets in at once when `max_concurrency` isn't given: 1 for a
+        backend that runs one request at a time; more for one that packs several into a pass."""
+        ...
+
+    @property
+    def takes_deadline(self) -> bool:
+        """Whether `forward` takes a `deadline` keyword (time.monotonic()), the latest a request
+        may still wait inside the backend before it raises EngineBusy (the Neuron backend, which
+        queues requests behind its device). The engine passes each request's --queue-timeout."""
+        ...
+
 
 def is_model_checkpoint(checkpoint: str, *, revision: str | None = None) -> bool:
     """Whether `checkpoint`, a directory or a Hub repo, has a decision_config.json of this
@@ -122,7 +135,7 @@ class DecisionEngine:
                 f"({self.max_concurrency} request(s) at a time)"
             )
         try:
-            if getattr(self.backend, "takes_deadline", False):
+            if self.backend.takes_deadline:
                 # A backend that queues requests behind its own lock (the Neuron backend's
                 # cross-request packing) waits there until the same deadline, then EngineBusy.
                 forward: Any = self.backend.forward
@@ -237,7 +250,7 @@ def load_decision_engine(
         weight,
         model_name=model_name or os.path.basename(checkpoint.rstrip("/")) or checkpoint,
         max_length=max_length,
-        max_concurrency=max_concurrency or int(getattr(backend, "default_concurrency", 1)),
+        max_concurrency=max_concurrency or backend.default_concurrency,
         queue_timeout=queue_timeout,
     )
     d = backend.describe()
