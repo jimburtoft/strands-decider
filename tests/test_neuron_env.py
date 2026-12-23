@@ -247,7 +247,9 @@ def test_the_nki_joint_threshold_follows_the_base_model(tmp_path, monkeypatch, e
     [
         ("google/gemma-4-26B-A4B-it", None, (None, 4352)),
         ("google/gemma-4-31B-it", None, (None, 4352)),
-        ("google/gemma-4-E2B-it", None, (None, None)),
+        ("google/gemma-4-E2B-it", None, (4352, None)),  # NKI_JOINT_MIN: from 4,352 at every layout
+        ("google/gemma-4-E4B-it", None, (4352, None)),
+        ("example/unmeasured", None, (None, None)),
         ("google/gemma-4-26B-A4B-it", "1024", (1024, None)),
     ],
 )
