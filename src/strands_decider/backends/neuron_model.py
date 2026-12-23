@@ -682,6 +682,7 @@ class Rank:
         )
         self.nki_tiles = _lnc() if any(s.q_local % _lnc() for s in self.shapes.values()) else 1
         self.nki_joint_min = int(opts.get("nki_joint_min", 2048 if _lnc() == 1 else 3072))
+        self.nki_passes = 0  # passes that took the NKI joint path (stats(), for the tests)
         if self.nki_joint:
             from .neuron_attn_nki import _kernel
 
@@ -866,6 +867,7 @@ class Rank:
 
             tabs = batch_tables(batch["qid"], sb, batch["state_valid"], self.nki_tiles)
             a_rows, a_tiles, a_state = (torch.from_numpy(x).to(dev) for x in tabs)
+            self.nki_passes += 1
         else:  # unused by the graphs: placeholders of fixed shape
             a_rows = a_tiles = a_state = state_valid
         timings: dict[str, float] = {}
@@ -1018,7 +1020,12 @@ def worker_main(
         if msg[0] == "stop":
             break
         if msg[0] == "stats":
-            st: dict[str, Any] = {"rank": rank, "compile_s": dict(r.compile_s)}
+            st: dict[str, Any] = {
+                "rank": rank,
+                "compile_s": dict(r.compile_s),
+                "nki_joint_passes": r.nki_passes,
+                "nki_tiles": r.nki_tiles,
+            }
             try:
                 from torch.neuron import memory as mem
 

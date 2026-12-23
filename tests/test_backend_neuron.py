@@ -105,6 +105,7 @@ LAYOUTS = {
 FLOAT32 = 5e-3  # float32 on the device against float32 on the CPU (4.3e-4 on the CPU alone)
 SAME = 1e-3  # one device graph, the same token positions: only masked keys differ
 FIRST_CORE = int(os.environ.get("STRANDS_NEURON_CORES", "0").split("-")[0])
+NKI_MIN = 128  # the neuron fixture's nki_joint_min: every bf16 pass takes NKI joint attention
 IMAGES = [image_b64(64, 48)]
 
 
@@ -196,11 +197,14 @@ def neuron(ckpt, devices):
             env["NEURON_CC_FLAGS"] = "--auto-cast=none"  # no float32 matmul in bf16
         # The tiny checkpoints' base model is none of the measured ones (neuron.MEASURED), so the
         # features those turn on by default are set here, as the measured checkpoints get them.
+        # NKI joint attention from the smallest bucket (128 tokens), so that these short prompts
+        # take it (the default threshold is 3,072 tokens at LNC=2); bf16 only, the kernel's dtype.
         settings = {
             "env": env,
             "dtype": dtype,
             "applies_readout": False,
-            "nki_joint": True,
+            "nki_joint": dtype == "bfloat16",
+            "nki_joint_min": NKI_MIN,
             **opts,
         }
 
@@ -237,6 +241,35 @@ def test_forward_agrees_with_the_cpu(ckpt, cpu, neuron, dtype):
     got = neuron(dtype=dtype).forward(state, questions)
     bound = FLOAT32 if dtype == "float32" else _bf16_bound(cpu, state, questions)
     assert _rel(truth, got) < bound, (_rel(truth, got), bound)
+    if dtype == "bfloat16":
+        _assert_nki_joint(neuron(dtype=dtype))
+
+
+def _assert_nki_joint(backend, tiles: int | None = None) -> None:
+    """Every rank's passes took the NKI joint path (stats' nki_joint_passes), with `tiles` query
+    tiles per head split over the physical cores if given."""
+    st = backend.stats()
+    assert all(s["nki_joint_passes"] > 0 for s in st), st
+    if tiles is not None:
+        assert all(s["nki_tiles"] == tiles for s in st), st
+
+
+def test_one_query_head_per_rank_takes_the_tile_split(ckpt, cpu, neuron):
+    """Four ranks over the tiny models' four query heads: one head per rank. At LNC=2 the NKI
+    kernel then splits each head's query tiles over the logical core's two physical cores
+    (nki_tiles 2) rather than its heads; the rows against the CPU's float32 and one rank's."""
+    from strands_decider.backends.neuron_moe_nki import lnc
+
+    state, questions = _prompt(ckpt)
+    questions = [*questions, *_random_ids(ckpt, 65, 130)]
+    truth = cpu["float32"].forward(state, questions)
+    bound = _bf16_bound(cpu, state, questions)
+    one = neuron(tp=1).forward(state, questions)
+    four = neuron(tp=4)
+    got = four.forward(state, questions)
+    _assert_nki_joint(four, tiles=lnc())
+    assert _rel(truth, got) < bound, (_rel(truth, got), bound)
+    assert _rel(one, got) < bound, (_rel(one, got), bound)
 
 
 # b ------------------------------------------------------------------------------------------
