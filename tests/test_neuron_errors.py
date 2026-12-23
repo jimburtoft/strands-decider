@@ -39,6 +39,7 @@ class _Rank:
         if rank in self.fail_start:
             raise RuntimeError(f"no NeuronCore for rank {rank}")
         self.rank, self.compile_s, self.rope_md5 = rank, {}, ""
+        self.nki_passes = self.nki_tiles = 0
 
     def forward(self, batch):
         kind = int(batch["ids"][0])
@@ -208,6 +209,7 @@ class _GlooRank:
 
     def __init__(self, path, world, rank, opts):
         self.world, self.rank, self.compile_s, self.rope_md5 = world, rank, {}, ""
+        self.nki_passes = self.nki_tiles = 0
         if opts.get("ignore_sigterm"):
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
