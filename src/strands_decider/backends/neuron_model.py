@@ -879,6 +879,9 @@ class Rank:
         self.names = WEIGHT_NAMES + (MOE_NAMES if self.top_k else ())
         self._fns: dict[Any, Any] = {}
         self.compile_s: dict[str, float] = {}
+        # The last image request's soft tokens (_image_rows), for its later passes.
+        self._soft_key: Any = None
+        self._soft: Any = None
 
     # The graphs, one per (kind, bucket); static ints are bound in closures.
     def _fn(self, key: tuple[Any, ...]) -> Any:
@@ -1052,15 +1055,30 @@ class Rank:
 
     def _image_rows(self, imgs: dict[str, Any], timings: dict[str, float]) -> Any:
         """Every image's soft tokens [N, D] in prompt order, from the vision tower (one image at a
-        time: each padded to the processor's fixed patch count, so one graph shape)."""
-        import torch
-
+        time: each padded to the processor's fixed patch count, so one graph shape). A request
+        whose questions take several passes encodes its images on the first (imgs["key"], the
+        request's id); its later passes send no pixels and reuse those soft tokens. Only the last
+        request's are kept."""
         if self.vision is None:
             raise ValueError("this rank has no vision tower")
+        key = imgs.get("key")
+        if imgs.get("pixels") is None:
+            if key is None or self._soft_key != key:
+                raise ValueError("an image pass without pixels, and no soft tokens for it")
+            timings["vision_reused"] = timings.get("vision_reused", 0.0) + 1
+            return self._soft
+        rows = self._encode_images(imgs, timings)
+        self._soft_key, self._soft = key, rows
+        return rows
+
+    def _encode_images(self, imgs: dict[str, Any], timings: dict[str, float]) -> Any:
+        import torch
+
         t0 = time.time()
         from .neuron_vision import CLIP_NAMES
 
         v, dev, out = self.vision, self.device, []
+        assert v is not None
         for px, pos, n in zip(imgs["pixels"], imgs["positions"], imgs["soft"], strict=True):
             soft = int(px.shape[0]) // (int(self.vision_cfg.pooling_kernel_size) ** 2)
             tb = self.vision_tables(torch.from_numpy(pos), soft)
