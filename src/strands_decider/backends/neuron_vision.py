@@ -29,6 +29,8 @@ from typing import Any
 
 PREFIX = "model."
 TOWER_WEIGHT = PREFIX + "vision_tower.patch_embedder.input_proj.weight"
+# One of a clipped tower's bounds (load_vision reads every linear's four of every layer).
+CLIP_WEIGHT = PREFIX + "vision_tower.encoder.layers.0.self_attn.q_proj.input_min"
 # A clipped layer's bounds per linear: input min, input max, output min, output max.
 CLIP_NAMES = ("c_q", "c_k", "c_v", "c_o", "c_gate", "c_up", "c_down")
 LAYER_NAMES = (
@@ -246,12 +248,13 @@ def _weight_names(path: str) -> set[str] | None:
         return None
 
 
-def vision_problem(path: str, world: int) -> str | None:
-    """Why the checkpoint at `path` can't run its vision tower over `world` ranks, or None when it
-    can. Decided once on the host, before any rank starts, from what the ranks would load:
-    decision_config.json must take images, the config must have Gemma 4's vision tower and the
-    weights its tensors. Any number of ranks works: a
-    tower whose heads or MLP columns don't divide them splits over fewer groups (load_vision)."""
+def vision_problem(path: str) -> str | None:
+    """Why the checkpoint at `path` can't run its vision tower, or None when it can. Decided once
+    on the host, before any rank starts, from what the ranks would load: decision_config.json
+    must take images, the config must have Gemma 4's vision tower and the weights its tensors
+    (with clipped linears, their bounds too). Any number of ranks works: a tower whose heads or
+    MLP columns don't divide them splits over fewer groups (load_vision), so the ranks don't
+    enter into it."""
     import transformers
 
     from ..core import DecisionConfig
@@ -269,7 +272,8 @@ def vision_problem(path: str, world: int) -> str | None:
         return "its weights have no vision tower"
     if getattr(vc, "model_type", "gemma4_vision") != "gemma4_vision":
         return f"its vision tower ({vc.model_type}) isn't one the Neuron backend runs"
-    del world
+    if getattr(vc, "use_clipped_linears", False) and CLIP_WEIGHT not in names:
+        return "its vision tower has clipped linears, but its weights have no clip bounds"
     return None
 
 
