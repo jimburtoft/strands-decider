@@ -497,15 +497,24 @@ class NeuronBackend:
         self.applies_readout = bool((opts or {}).get("applies_readout", True))
         # Images (STRANDS_NEURON_VISION; on by default for the checkpoints in MEASURED): Gemma 4's
         # image processor on the host, the vision tower on every rank. Both sides follow one
-        # decision made here (neuron_vision.vision_problem: the checkpoint takes images, has the
-        # tower's weights, and the tower splits over tp ranks); otherwise image requests get 422
-        # (NO_VISION) and a warning says why, rather than a load or request failure.
+        # decision made here (neuron_vision.vision_problem: the checkpoint takes images and has
+        # the tower's weights; any rank count splits, over groups when it doesn't divide);
+        # otherwise image requests get 422 (NO_VISION) and a warning says why, rather than a
+        # load or request failure.
         self.image_processor: Any = None
-        self.vision_problem: str | None = "off (STRANDS_NEURON_VISION=0)"
-        if (opts or {}).get("vision", measured_default(path, "vision")):
+        want = (opts or {}).get("vision")
+        if want is None:
+            on = measured_default(path, "vision")
+            self.vision_problem: str | None = (
+                None if on else "off: not measured for this checkpoint (STRANDS_NEURON_VISION=1)"
+            )
+        else:
+            on = bool(want)
+            self.vision_problem = None if on else "off (STRANDS_NEURON_VISION=0)"
+        if on:
             from .neuron_vision import vision_problem
 
-            self.vision_problem = vision_problem(path, tp)
+            self.vision_problem = vision_problem(path)
             if self.vision_problem is None:
                 from .images import load_image_processor
 
@@ -514,7 +523,7 @@ class NeuronBackend:
                 )
                 if self.image_processor is None:
                     self.vision_problem = "its image processor didn't load"
-            else:
+            if self.vision_problem is not None:
                 warnings.warn(
                     f"--device neuron: images are refused for this checkpoint: {self.vision_problem}",
                     stacklevel=2,
@@ -848,10 +857,17 @@ class NeuronBackend:
             room = self.question_buckets[-1]
             if len(state) <= self.joint_max:
                 room = min(room, self.token_buckets[-1] - len(state))
+            key = None  # the request's images: encoded on its first pass, reused by the others
             for run in passes(questions, room, self.row_buckets[-1]):
                 batch = self._pack(state, [questions[i] for i in run])
                 if pixels is not None:
                     batch["images"] = self._image_batch(pixels, images, len(batch["ids"]))
+                    if key is None:
+                        key = self._req + 1  # this pass's id (_run), unique per request
+                    else:
+                        # The ranks keep the first pass's soft tokens: no pixels resent.
+                        batch["images"].update(pixels=None, positions=None)
+                    batch["images"]["key"] = key
                 out, t = self._run(batch)
                 rows.extend(out[: len(run)])
                 for k, v in t.items():
