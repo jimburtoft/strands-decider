@@ -219,6 +219,11 @@ class TransformersBackend:
     def takes_images(self) -> bool:
         return self.image_processor is not None
 
+    # The engine's DecisionBackend: one request at a time by default, and forward takes no
+    # deadline (it never waits behind a lock of its own beyond the MPS turn).
+    default_concurrency = 1
+    takes_deadline = False
+
     def describe(self) -> dict[str, Any]:
         return {
             "backend": "transformers",
