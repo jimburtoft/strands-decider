@@ -405,10 +405,13 @@ def test_the_pack_budget_follows_the_base_model(tmp_path, monkeypatch, base, env
 
 
 @pytest.mark.parametrize("tokens", [0, 99999])
-def test_pack_max_tokens_must_fit_the_largest_joint_bucket(tmp_path, tokens) -> None:
-    """STRANDS_NEURON_PACK_MAX_TOKENS past the largest joint bucket (or not positive) is refused
-    when the backend is built, before any worker starts."""
+def test_pack_max_tokens_must_fit_the_largest_joint_bucket(tmp_path, monkeypatch, tokens) -> None:
+    """With packing on, STRANDS_NEURON_PACK_MAX_TOKENS past the largest joint bucket (or not
+    positive) is refused when the backend is built, before any worker starts. With packing off
+    it is unused, and not checked."""
     pytest.importorskip("transformers")
+    import multiprocessing
+
     from decision_support import model_checkpoint
 
     path = model_checkpoint(tmp_path / "ckpt")
@@ -417,5 +420,28 @@ def test_pack_max_tokens_must_fit_the_largest_joint_bucket(tmp_path, tokens) -> 
             str(path),
             tp=1,
             compile=False,
-            opts={"pack_max_tokens": tokens, "applies_readout": False},
+            opts={"pack_max_tokens": tokens, "max_requests_per_pass": 8, "applies_readout": False},
         )
+
+    class _Proc:  # no worker starts
+        def __init__(self, target, args, daemon):
+            pass
+
+        def start(self):
+            pass
+
+        def is_alive(self):
+            return False
+
+        def join(self, timeout=None):
+            pass
+
+    monkeypatch.setattr(multiprocessing.get_context("spawn"), "Process", _Proc)
+    monkeypatch.setattr(neuron.NeuronBackend, "_get", lambda self, timeout: ("ready",))
+    b = neuron.NeuronBackend(
+        str(path),
+        tp=1,
+        compile=False,
+        opts={"pack_max_tokens": tokens, "max_requests_per_pass": 1, "applies_readout": False},
+    )
+    b.close()

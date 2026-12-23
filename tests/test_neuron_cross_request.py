@@ -179,10 +179,9 @@ class _FakeBackend:
         b.max_requests_per_pass = opts.get("k", 4)
         b.pack_max_tokens = opts.get("tokens", 4096)
         b.pack_wait_s = opts.get("wait", 0.0)
-        b.pack_min_queue = opts.get("min_queue", 2)
-        b._queue, b._queued, b._packer = [], threading.Condition(), None
+        b._queue, b._queued, b._packer, b._inflight = [], threading.Condition(), None, []
         b.pack_stats = {"passes": 0, "requests": 0, "max_requests": 0}
-        b._lock, b._req, b.last_timings = threading.Lock(), 0, {}
+        b._lock, b._req, b._timings = threading.Lock(), 0, threading.local()
         b.applies_readout, b.image_processor = False, None
         b.calls = []
 
@@ -196,7 +195,7 @@ class _FakeBackend:
                 (tok,) = np.nonzero(qid == g)[:1]
                 r = seg[tok[0]]
                 out[g] = (ids[qid == r].sum(), ids[tok].sum())
-            return out, {}
+            return out, {"forward_s": float(len(b.calls))}
 
         b._run = run
         return b
@@ -239,34 +238,6 @@ def test_concurrent_forwards_share_passes() -> None:
     assert len(b.calls) < 8 and b.pack_stats["requests"] == 8
     assert b.pack_stats["max_requests"] <= 4
     b._closed = True
-
-
-def test_a_shallow_queue_runs_its_head_alone() -> None:
-    """With pack_min_queue 4, a pass takes several requests only once 4 are queued: fewer run
-    one per pass (the same answers either way)."""
-    b = _FakeBackend(k=8, min_queue=4, pass_s=0.05)
-    reqs = _requests()[:3]
-    got: dict = {}
-    th = [
-        threading.Thread(target=lambda i=i: got.__setitem__(i, b.forward(*reqs[i])))
-        for i in range(3)
-    ]
-    for t in th:
-        t.start()
-        time.sleep(0.01)
-    for t in th:
-        t.join()
-    for i, (s, qs) in enumerate(reqs):
-        np.testing.assert_array_equal(got[i], _want(s, qs))
-    assert b.pack_stats["max_requests"] == 1
-    b2 = _FakeBackend(k=8, min_queue=2, pass_s=0.05)
-    th = [threading.Thread(target=lambda i=i: b2.forward(*reqs[i])) for i in range(3)]
-    for t in th:
-        t.start()
-        time.sleep(0.01)
-    for t in th:
-        t.join()
-    assert b2.pack_stats["max_requests"] >= 2
 
 
 def test_errors_reach_every_caller_in_the_pass() -> None:
@@ -325,6 +296,116 @@ def test_the_device_lock_is_waited_for_until_the_deadline() -> None:
             b.forward([1] * 100, [[2] * 10], deadline=time.monotonic() + 0.05)
     finally:
         b._lock.release()
+    b._closed = True
+
+
+def test_a_request_behind_a_busy_device_honours_its_deadline() -> None:
+    """The device held by something else (an unpacked request's pass, here a timer thread holding
+    the lock for 1.5 s): a packable request with a 0.2 s deadline gets EngineBusy at ~0.2 s, not
+    its rows after 1.5 s. The packer takes requests only once it holds the device, so the request
+    waits in the queue under its own deadline (Matt's repro on #5)."""
+    from strands_decider.refusals import EngineBusy
+
+    b = _FakeBackend(k=4)
+    b._lock.acquire()
+    threading.Timer(1.5, b._lock.release).start()
+    t0 = time.monotonic()
+    with pytest.raises(EngineBusy):
+        b.forward([1] * 40, [[2] * 10], deadline=t0 + 0.2)
+    waited = time.monotonic() - t0
+    assert 0.15 < waited < 0.6, waited
+    assert not b._queue
+    # Once the device is free the packer serves the next request (none was left half-taken).
+    time.sleep(1.5)
+    np.testing.assert_array_equal(b.forward([3] * 40, [[4] * 10]), _want([3] * 40, [[4] * 10]))
+    b._closed = True
+
+
+def test_queued_requests_past_their_deadline_are_not_run() -> None:
+    """A request still queued when the packer gets the device, but past its deadline, fails
+    with EngineBusy rather than being run for a caller that has given up."""
+    from strands_decider.refusals import EngineBusy
+
+    b = _FakeBackend(k=4)
+    from strands_decider.backends.neuron import _Waiting
+
+    late = _Waiting([1] * 40, [[2] * 10], deadline=time.monotonic() - 1.0)
+    ok = _Waiting([3] * 40, [[4] * 10], deadline=time.monotonic() + 10.0)
+    b._queue = [late, ok]
+    with b._lock:
+        take = b._take()
+    assert take == [ok]
+    assert late.done.is_set() and isinstance(late.error, EngineBusy)
+    b._closed = True
+
+
+def test_forward_many_waits_for_the_device_until_its_deadline_and_stops_on_close() -> None:
+    """forward_many takes the device as forward does: EngineBusy past its deadline, and
+    RuntimeError (closed) after close() instead of running."""
+    from strands_decider.refusals import EngineBusy
+
+    b = _FakeBackend(k=2)
+    reqs = _requests()
+    b._lock.acquire()
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(EngineBusy):
+            b.forward_many(reqs, deadline=t0 + 0.1)
+        assert time.monotonic() - t0 < 0.5
+    finally:
+        b._lock.release()
+    assert not b.calls
+    b.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        b.forward_many(reqs)
+    assert not b.calls
+
+
+def test_close_releases_the_requests_of_the_running_pass() -> None:
+    """close() during a packed pass: its callers fail at once with the closed error instead of
+    waiting for the pass (bounded only by the ranks' own timeout)."""
+    b = _FakeBackend(k=4, pass_s=2.0)
+    errors: dict = {}
+
+    def call(i):
+        try:
+            b.forward([i + 1] * 20, [[i + 2] * 4])
+        except RuntimeError as e:
+            errors[i] = str(e)
+
+    th = [threading.Thread(target=call, args=(i,)) for i in range(3)]
+    for t in th:
+        t.start()
+    time.sleep(0.3)  # the packer is in the 2 s pass
+    assert b._inflight
+    t0 = time.monotonic()
+    b.close()
+    for t in th:
+        t.join(timeout=1.0)
+        assert not t.is_alive()
+    assert time.monotonic() - t0 < 1.0
+    assert len(errors) == 3 and all("closed" in e for e in errors.values())
+
+
+def test_last_timings_are_each_callers_own() -> None:
+    """last_timings is per calling thread: a caller reads its own last call's passes, packed
+    (the packer's pass, shared with its pass-mates) or not, never another thread's."""
+    b = _FakeBackend(k=4, pass_s=0.05)
+    seen: dict = {}
+
+    def call(i):
+        b.forward([i + 1] * 20, [[i + 2] * 4])
+        seen[i] = dict(b.last_timings)
+
+    th = [threading.Thread(target=call, args=(i,)) for i in range(4)]
+    for t in th:
+        t.start()
+    for t in th:
+        t.join()
+    assert all("forward_s" in v for v in seen.values())
+    assert b.last_timings == {}  # this thread made no call
+    b.forward_many(_requests()[:1])
+    assert b.last_timings == {"forward_s": float(len(b.calls))}
     b._closed = True
 
 
