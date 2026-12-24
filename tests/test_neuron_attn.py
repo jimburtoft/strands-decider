@@ -96,7 +96,7 @@ def test_tile_split_tables_give_every_core_the_same_trip_counts() -> None:
     np.testing.assert_array_equal(rows2[: rows1.shape[0]], rows1)
     per = t2.shape[1] // 4
     for i in range(per):
-        a, b = i, per + i
+        a, b = 2 * i, 2 * i + 1  # the cores take alternate tiles: neighbours run side by side
         assert tuple(t2[0, 2 * a : 2 * a + 2]) == tuple(t2[0, 2 * b : 2 * b + 2])
     for j in range(t1.shape[1] // 2):
         lo, hi = t1[0, 2 * j], t1[0, 2 * j + 1]

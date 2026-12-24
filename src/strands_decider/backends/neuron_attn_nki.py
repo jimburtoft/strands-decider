@@ -73,13 +73,15 @@ def attn_tables(
             tiles[0, 2 * t] = int(np.min(q[:, 2])) // KT
             tiles[0, 2 * t + 1] = -(-int(np.max(q[:, 3])) // KT)
     if tile_multiple > 1:
-        # The physical cores take query tiles c * per + i (core c); their loops must run the same
-        # trip counts (they synchronise inside the kernel; uneven counts hang on the device), so
-        # the i-th tile of every core loops over the union of their key tiles. The extra key
-        # tiles are masked for its rows (range_select), so the result is the same.
+        # The physical cores take every tile_multiple-th query tile (core c: tiles i *
+        # tile_multiple + c), so the tiles that run side by side are neighbours and their
+        # question key tiles mostly coincide. Their loops must run the same trip counts (they
+        # synchronise inside the kernel; uneven counts hang on the device), so the i-th tile of
+        # every core loops over the union of their key tiles. The extra key tiles are masked for
+        # its rows (range_select), so the result is the same.
         per = nt // tile_multiple
         for i in range(per):
-            idx = [c * per + i for c in range(tile_multiple)]
+            idx = [i * tile_multiple + c for c in range(tile_multiple)]
             live = [j for j in idx if tiles[0, 2 * j + 1] > tiles[0, 2 * j]]
             if not live:
                 continue
@@ -141,7 +143,7 @@ def _build_kernel(ncores: int = 1) -> Any:
         h // (NQ / NKV). Returns [NQ, Tq, d] bf16: the attention over the state's keys and each
         row's own question's keys. With several physical cores, each takes NQ / ncores heads, or,
         when the heads don't split over them (one head per rank: the 12B at TP16, E2B and E4B at
-        TP8), every head and Tq / (128 ncores) query tiles (attn_tables' tile_multiple)."""
+        TP8), every head and every ncores-th query tile (attn_tables' tile_multiple)."""
         NQ, D, TQ = qt.shape
         NKV = kt.shape[0]
         TK = kt.shape[2]
@@ -153,12 +155,12 @@ def _build_kernel(ncores: int = 1) -> Any:
         core = nl.program_id(axis=0) if ncores > 1 else 0
         if NQ % ncores == 0:  # the heads over the cores, every query tile on each
             hpc, h0 = NQ // ncores, core * (NQ // ncores)
-            t_lo, t_hi = 0, NT
-        else:  # every head on each core, the query tiles over the cores
+            t_lo, t_step = 0, 1
+        else:  # every head on each core, every ncores-th query tile (attn_tables' tile_multiple)
             if NT % ncores:
                 raise ValueError(f"{NT} query tiles don't split over {ncores} cores")
             hpc, h0 = NQ, 0
-            t_lo, t_hi = core * (NT // ncores), (core + 1) * (NT // ncores)
+            t_lo, t_step = core, ncores
         out = nl.ndarray((NQ, TQ, D), dtype=qt.dtype, buffer=nl.shared_hbm)
         ident = nl.shared_identity_matrix(P, dtype=nl.bfloat16)
 
@@ -191,7 +193,7 @@ def _build_kernel(ncores: int = 1) -> Any:
             nisa.dma_copy(dst=rx, src=recip[h, 0:P, 0:NT])
             stats.append((mx, rx))
 
-        for t in range(t_lo, t_hi):
+        for t in range(t_lo, NT, t_step):
             r0 = t * P
             rb = nl.ndarray((P, 2), dtype=nl.float32, buffer=nl.sbuf)
             nisa.dma_copy(dst=rb, src=rows[r0 : r0 + P, 2:4])
