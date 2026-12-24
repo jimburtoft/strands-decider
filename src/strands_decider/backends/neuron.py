@@ -106,7 +106,15 @@ NKI_JOINT_MIN_TILE_SPLIT: dict[str, int] = {
 # neutral or better at every layout measured).
 # The 12B at 4 cores the same: Typed Decisions at 8 clients 13.3 packed into 4,096 vs 14.1 off,
 # 14.4 at 2,048.
-PACK_MAX_TOKENS: dict[str, int] = {_31B: 2048, _12B: 2048}
+PACK_MAX_TOKENS: dict[str, int] = {_31B: 2048, _12B: 2048, _26B: 8192}
+
+# neuronx-cc flags a checkpoint's graphs compile with when NEURON_CC_FLAGS is unset (and
+# STRANDS_NEURON_CC_FLAGS doesn't say otherwise), by base model: the new code generator and the
+# collective/compute overlap (CC_FLAGS). The 26B-A4B at 16 copies of 8 NeuronCores (LNC=1, routed
+# 512, fine buckets, a trn2.48xlarge): JevBench 1 question 414 against 381 requests per second,
+# 30 questions 60.0 against 54.5, Typed Decisions 308 against 277; one copy of 64 cores (LNC=2):
+# 30 questions 117 ms at the median against 120 (docs/inference.md).
+COMPILER_FLAGS: dict[str, str] = {_26B: "--disable-legacy-codegen " + CC_FLAGS}
 
 
 def base_model(path: str) -> str | None:
@@ -1206,10 +1214,18 @@ def load_backend(
     env: dict[str, str] = {}
     if v := os.environ.get("STRANDS_NEURON_CORES"):  # such as 16-31: rank r takes the r-th
         env["NEURON_RT_VISIBLE_CORES"] = v
-    # neuronx-cc's collective/compute overlap is faster on short prompts but doesn't compile
-    # the split pass's graphs (NCC_IBTN175), so it is opt-in.
-    if os.environ.get("STRANDS_NEURON_CC_OVERLAP") == "1" and "NEURON_CC_FLAGS" not in os.environ:
-        env["NEURON_CC_FLAGS"] = CC_FLAGS
+    # The compiler's flags: NEURON_CC_FLAGS wins; else STRANDS_NEURON_CC_FLAGS ("" for none);
+    # else the checkpoint's own (COMPILER_FLAGS); else, with STRANDS_NEURON_CC_OVERLAP=1, the
+    # collective/compute overlap alone (opt-in elsewhere: on SDK 2.33 it didn't compile the split
+    # pass's graphs, NCC_IBTN175).
+    if "NEURON_CC_FLAGS" not in os.environ:
+        flags = os.environ.get("STRANDS_NEURON_CC_FLAGS")
+        if flags is None:
+            flags = COMPILER_FLAGS.get(base_model(path) or "", "")
+            if not flags and os.environ.get("STRANDS_NEURON_CC_OVERLAP") == "1":
+                flags = CC_FLAGS
+        if flags:
+            env["NEURON_CC_FLAGS"] = flags
     opts["env"] = env
     backend = NeuronBackend(path, tp=tp, compile=compile, max_length=max_length, opts=opts)
     # Compile (or load from the NEFF cache) the common buckets before the first request:

@@ -414,12 +414,14 @@ def test_packing_is_off_by_default_for_unmeasured_checkpoints(monkeypatch) -> No
     [
         ("google/gemma-4-31B-it", {}, 2048),
         ("google/gemma-4-31B-it", {"STRANDS_NEURON_PACK_MAX_TOKENS": "4096"}, 4096),
-        ("google/gemma-4-26B-A4B-it", {}, None),
+        ("google/gemma-4-26B-A4B-it", {}, 8192),
+        ("google/gemma-4-E2B-it", {}, None),
     ],
 )
 def test_the_pack_budget_follows_the_base_model(tmp_path, monkeypatch, base, env, want) -> None:
-    """The 31B packs into 2,048-token passes by default (neuron.PACK_MAX_TOKENS); the variable
-    wins, and other checkpoints keep the backend's own 4,096."""
+    """The 31B packs into 2,048-token passes by default and the 26B-A4B into 8,192
+    (neuron.PACK_MAX_TOKENS); the variable wins, and other checkpoints keep the backend's own
+    4,096."""
     import json
 
     from core_support import decision_config_fixture
@@ -534,3 +536,35 @@ def test_host_malloc_sends_large_blocks_to_mmap(fixed, mmapped) -> None:
         check=True,
     ).stdout
     assert (int(out) >= 8 << 20) is mmapped
+
+
+@pytest.mark.parametrize(
+    ("base", "env", "want"),
+    [
+        ("google/gemma-4-26B-A4B-it", {}, neuron.COMPILER_FLAGS["google/gemma-4-26B-A4B-it"]),
+        ("google/gemma-4-26B-A4B-it", {"STRANDS_NEURON_CC_FLAGS": ""}, None),
+        ("google/gemma-4-26B-A4B-it", {"STRANDS_NEURON_CC_FLAGS": "-O1"}, "-O1"),
+        ("google/gemma-4-26B-A4B-it", {"NEURON_CC_FLAGS": "--auto-cast=none"}, None),
+        ("google/gemma-4-E2B-it", {}, None),
+        ("google/gemma-4-E2B-it", {"STRANDS_NEURON_CC_OVERLAP": "1"}, neuron.CC_FLAGS),
+    ],
+)
+def test_the_compiler_flags_follow_the_base_model(tmp_path, monkeypatch, base, env, want) -> None:
+    """The 26B-A4B compiles with neuron.COMPILER_FLAGS by default; STRANDS_NEURON_CC_FLAGS
+    replaces them ("" for none), NEURON_CC_FLAGS (the compiler's own variable, read by the ranks)
+    leaves them unset, and other checkpoints compile with none unless STRANDS_NEURON_CC_OVERLAP=1."""
+    import json
+
+    from core_support import decision_config_fixture
+
+    config = decision_config_fixture()
+    config["provenance"] = {**config["provenance"], "base_model": base}
+    (tmp_path / "decision_config.json").write_text(json.dumps(config))
+    monkeypatch.setattr(neuron, "NeuronBackend", _Stub)
+    monkeypatch.setenv("STRANDS_NEURON_TP", "2")
+    for k in ("NEURON_CC_FLAGS", "STRANDS_NEURON_CC_FLAGS", "STRANDS_NEURON_CC_OVERLAP"):
+        monkeypatch.delenv(k, raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    opts = neuron.load_backend(str(tmp_path), compile=False).opts
+    assert opts["env"].get("NEURON_CC_FLAGS") == want
