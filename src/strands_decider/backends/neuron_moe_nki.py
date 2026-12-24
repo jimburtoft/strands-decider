@@ -13,8 +13,11 @@ projection over the core's half, scale each row by its routing weight, and add t
 core's own bf16 partial sums in HBM (DMA read-modify-write). After a barrier the two cores add
 the partials into the bf16 result, each for every other 128-row tile. Both cores run the same
 trip counts (with the cores on different experts, dynamic loops of 8 or more iterations hung
-the core). Each expert's first chunk runs outside the dynamic loop. At LNC=1 (`lnc()`) the one
-core takes the whole intermediate dimension and its sums are the result.
+the core). Each expert's first chunk runs outside the dynamic loop. The scheduler does not
+overlap one trip of a dynamic loop with the next, so the kernel pipelines by hand: each chunk
+gathers the next chunk's inputs while it computes and adds the previous chunk's rows, and the
+next expert's gate/up weights load into a second SBUF slot during the current expert. At LNC=1
+(`lnc()`) the one core takes the whole intermediate dimension and its sums are the result.
 
 Imports of torch-neuronx, nki and nkilib happen on first use, so this module imports anywhere.
 """
@@ -47,185 +50,259 @@ def lnc() -> int:
     return int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))
 
 
-def _build_kernel(ncores: int = 2, static_chunks: int = 1) -> Any:
+def _build_kernel(
+    ncores: int = 2,
+    prefetch: bool = True,
+    defer_scatter: bool = True,
+    prefetch_weights: bool = True,
+    hwdge_weights: bool = True,
+) -> Any:
+    """The routed-experts kernel for `ncores` physical cores per logical core. The flags (all on
+    by default) switch each pipelining step off on its own, for A/B runs and the simulator:
+    `prefetch` gathers the next chunk's token ids, rows of x and routing weights while the
+    current chunk computes; `defer_scatter` adds a chunk's rows into the partial sums at the
+    start of the next chunk instead of at its end; `prefetch_weights` loads the next expert's
+    gate/up weights into a second SBUF slot during the current expert; `hwdge_weights` puts the
+    weight loads on the hardware DMA queues, apart from the gathers' and scatter-adds'."""
     import nki
     import nki.isa as nisa
     import nki.language as nl
 
     core_barrier = _lnc_core_barrier or nisa.core_barrier
+    bf16, i32, f32, sbuf = nl.bfloat16, nl.int32, nl.float32, nl.sbuf
 
     @nki.jit  # type: ignore[untyped-decorator]
     def routed_kernel(x: Any, idx: Any, nch: Any, aff: Any, wgu: Any, wd: Any) -> Any:
-        """x [T, D] bf16; idx [EL, T/P, P] int32: each expert's token ids, then T + slot in the
-        unused slots of its last chunk (they gather row T - 1, weigh 0, and add to partial row
-        T + slot, unique in the chunk); nch [1, EL] int32: chunks per expert; aff [(T+P)*EL, 1]
-        float32: token t's weight for expert e at t*EL + e (0 for t >= T); wgu [D, EL, 2I]
-        (gate | up), wd [EL, I, D]: the model's layout. Returns [T, D] bf16."""
+        """x [T, D] bf16; idx [EL, T/P + 1, P] int32: each expert's token ids, then T + slot in
+        the unused slots of its last chunk and in one more chunk of padding (they gather row
+        T - 1, weigh 0, and add to partial row T + slot, unique in the chunk); nch [1, EL] int32:
+        chunks per expert; aff [(T+P)*EL, 1] float32: token t's weight for expert e at t*EL + e
+        (0 for t >= T); wgu [D, EL, 2I] (gate | up), wd [EL, I, D]: the model's layout. Returns
+        [T, D] bf16."""
         _, EL, I2 = wgu.shape
         inter = I2 // 2
         H = inter // ncores
-        NCH = idx.shape[1]
+        NCHX = idx.shape[
+            1
+        ]  # chunk slots per expert: T/P, then the padding chunk a prefetch may read
+        NCH = NCHX - 1
         T = NCH * P
         TP, D = T + P, x.shape[1]
         KD = D // P
         KH = (H + P - 1) // P
         core = nl.program_id(axis=0) if ncores > 1 else 0
-        out = nl.ndarray((ncores * TP, D), dtype=nl.bfloat16, buffer=nl.shared_hbm)
+        out = nl.ndarray((ncores * TP, D), dtype=bf16, buffer=nl.shared_hbm)
         base = core * TP
+        ident = nl.shared_identity_matrix(P, dtype=bf16)
+        idx2 = idx.reshape((EL * NCHX, P))
+        row = EL * I2  # rows of wgu are EL * 2I apart
+        dge = {"dge_mode": nisa.dge_mode.hwdge} if hwdge_weights else {}
 
-        zero = nl.ndarray((P, D), dtype=nl.bfloat16, buffer=nl.sbuf)
-        nisa.memset(dst=zero, value=0.0)
+        # SBUF, allocated once: a function with a dynamic loop gets no automatic address rotation,
+        # so every second buffer below is explicit. Weights: one or two gate/up slots, one down.
+        wgs = [
+            nl.ndarray((P, KD, 2 * H), dtype=bf16, buffer=sbuf)
+            for _ in range(2 if prefetch_weights else 1)
+        ]
+        wdn = nl.ndarray((P, KH, D), dtype=bf16, buffer=sbuf)
+        # A chunk's inputs: set 1 holds the dynamic loop's next chunk; sets 0 and 2 the even and
+        # odd experts' first chunks.
+        xs = [nl.ndarray((P, D), dtype=bf16, buffer=sbuf) for _ in range(3)]
+        tok = [nl.ndarray((P, 1), dtype=i32, buffer=sbuf) for _ in range(3)]
+        af = [nl.ndarray((P, 1), dtype=f32, buffer=sbuf) for _ in range(3)]
+        tok_x = [nl.ndarray((P, 1), dtype=i32, buffer=sbuf) for _ in range(3)]
+        addr = [nl.ndarray((P, 1), dtype=i32, buffer=sbuf) for _ in range(3)]
+        # The chunk being computed: its token ids and weights; tok_s: the ids of the chunk whose
+        # scatter-add is due (copied at a chunk's end, so the copy never waits on that DMA).
+        tok_c = nl.ndarray((P, 1), dtype=i32, buffer=sbuf)
+        tok_s = nl.ndarray((P, 1), dtype=i32, buffer=sbuf)
+        af_c = nl.ndarray((P, 1), dtype=f32, buffer=sbuf)
+        zero = nl.ndarray((P, D), dtype=bf16, buffer=sbuf)
+        xT = nl.ndarray((P, KD, P), dtype=bf16, buffer=sbuf)
+        h = nl.ndarray((P, 2 * H), dtype=f32, buffer=sbuf)
+        g = nl.ndarray((P, H), dtype=f32, buffer=sbuf)
+        m = nl.ndarray((P, H), dtype=bf16, buffer=sbuf)
+        mT = nl.ndarray((P, KH, P), dtype=bf16, buffer=sbuf)
+        y = nl.ndarray((P, D), dtype=f32, buffer=sbuf)
+
+        nisa.memset(dst=zero, value=0.0)  # zero this core's partial sums
         for r in range(TP // P):
             nisa.dma_copy(dst=out[base + r * P : base + (r + 1) * P, 0:D], src=zero)
 
-        ident = nl.shared_identity_matrix(P, dtype=nl.bfloat16)
-        idx2 = idx.reshape((EL * NCH, P))
-
-        row = EL * I2  # rows of wgu are EL * 2I apart
-
-        for e in range(EL):
-            # This core's half of the expert: gate columns core*H.., up columns I + core*H.., down
-            # rows core*H..; one strided DMA per gate/up half over the KD row tiles, and one for
-            # the whole down-projection tiles.
-            wg = nl.ndarray((P, KD, 2 * H), dtype=nl.bfloat16, buffer=nl.sbuf)
+        def load_gate_up(e: int) -> None:
+            # This core's half of the expert: gate columns core*H.., up columns I + core*H..; one
+            # strided DMA per half over the KD row tiles.
+            w = wgs[e % len(wgs)]
             for half, c0 in ((0, core * H), (1, inter + core * H)):
                 nisa.dma_copy(
-                    dst=wg[0:P, 0:KD, half * H : (half + 1) * H],
+                    dst=w[0:P, 0:KD, half * H : (half + 1) * H],
                     src=wgu.ap([[row, P], [P * row, KD], [1, H]], offset=e * I2 + c0),
+                    **dge,
                 )
-            wdn = nl.ndarray((P, KH, D), dtype=nl.bfloat16, buffer=nl.sbuf)
-            kf, r0 = H // P, core * H
+
+        def load_down(e: int) -> None:
+            kf, r0 = H // P, core * H  # down rows core*H..: the whole tiles, then the rest
             if kf:
                 nisa.dma_copy(
                     dst=wdn[0:P, 0:kf, 0:D],
                     src=wd.ap([[D, P], [P * D, kf], [1, D]], offset=(e * inter + r0) * D),
+                    **dge,
                 )
             if H % P:
-                nisa.dma_copy(dst=wdn[0 : H % P, kf, 0:D], src=wd[e, r0 + kf * P : r0 + H, 0:D])
-            cnt_d = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+                nisa.dma_copy(
+                    dst=wdn[0 : H % P, kf, 0:D], src=wd[e, r0 + kf * P : r0 + H, 0:D], **dge
+                )
+
+        def fetch(s: int, e: int, r: int, j: Any = None) -> None:
+            """Into input set s: the token ids of idx2 row r (+ j, at run time), their rows of x
+            (padding slots: row T - 1) and their weights for expert e."""
+            if j is None:
+                nisa.dma_copy(dst=tok[s], src=idx2[r : r + 1, 0:P].reshape((P, 1)))
+            else:
+                nisa.dma_copy(
+                    dst=tok[s],
+                    src=idx2.ap(
+                        pattern=[[1, P], [1, 1]], offset=r * P, scalar_offset=j, indirect_dim=0
+                    ),
+                )
+            nisa.tensor_scalar(dst=tok_x[s], data=tok[s], op0=nl.minimum, operand0=T - 1)
+            nisa.dma_copy(
+                dst=xs[s],
+                src=x.ap([[D, P], [1, D]], offset=0, vector_offset=tok_x[s], indirect_dim=0),
+            )
+            nisa.tensor_scalar(
+                dst=addr[s], data=tok[s], op0=nl.multiply, operand0=EL, op1=nl.add, operand1=e
+            )
+            nisa.dma_copy(
+                dst=af[s],
+                src=aff.ap([[1, P], [1, 1]], offset=0, vector_offset=addr[s], indirect_dim=0),
+            )
+
+        def scatter() -> None:
+            # The computed chunk's rows into this core's partial sums (DMA read-modify-write).
+            dst = out.ap([[D, P], [1, D]], offset=base * D, vector_offset=tok_s, indirect_dim=0)
+            nisa.dma_compute(dst=dst, srcs=[dst, y], reduce_op=nl.add)
+
+        def chunk(s: int, e: int, nxt: Any, pending: bool) -> None:
+            """One chunk of expert e from input set s. `nxt()` issues the next chunks' fetches once
+            set s's rows are transposed; `pending`: the previous chunk's scatter-add is due."""
+            if not prefetch and s == 1:
+                nxt()  # the fetch of this very chunk, then wait for it
+            if pending:
+                scatter()
+            nisa.tensor_copy(dst=tok_c, src=tok[s])
+            nisa.tensor_copy(dst=af_c, src=af[s])
+            for k in range(KD):
+                tp = nl.ndarray((P, P), dtype=bf16, buffer=nl.psum)
+                nisa.nc_matmul(
+                    dst=tp,
+                    stationary=xs[s][0:P, k * P : (k + 1) * P],
+                    moving=ident,
+                    is_transpose=True,
+                )
+                nisa.tensor_copy(dst=xT[0:P, k, 0:P], src=tp)
+            if prefetch:
+                nxt()
+            w = wgs[e % len(wgs)]
+            for n0 in range(0, 2 * H, PSUM_F):
+                nsz = min(PSUM_F, 2 * H - n0)
+                ps = nl.ndarray((P, PSUM_F), dtype=f32, buffer=nl.psum)
+                for k in range(KD):
+                    nisa.nc_matmul(
+                        dst=ps[0:P, 0:nsz],
+                        stationary=xT[0:P, k, 0:P],
+                        moving=w[0:P, k, n0 : n0 + nsz],
+                        accumulate=(k > 0),
+                    )
+                nisa.tensor_copy(dst=h[0:P, n0 : n0 + nsz], src=ps[0:P, 0:nsz])
+            nisa.activation(dst=g, op=nl.gelu_apprx_tanh, data=h[0:P, 0:H], scale=1.0)
+            nisa.tensor_tensor(dst=m, data1=g, data2=h[0:P, H : 2 * H], op=nl.multiply)
+            for k in range(KH):
+                ksz = min(P, H - k * P)
+                tp2 = nl.ndarray((P, P), dtype=bf16, buffer=nl.psum)
+                nisa.nc_matmul(
+                    dst=tp2[0:ksz, 0:P],
+                    stationary=m[0:P, k * P : k * P + ksz],
+                    moving=ident,
+                    is_transpose=True,
+                )
+                nisa.tensor_copy(dst=mT[0:ksz, k, 0:P], src=tp2[0:ksz, 0:P])
+            for n0 in range(0, D, PSUM_F):
+                nsz = min(PSUM_F, D - n0)
+                ps2 = nl.ndarray((P, PSUM_F), dtype=f32, buffer=nl.psum)
+                for k in range(KH):
+                    ksz = min(P, H - k * P)
+                    nisa.nc_matmul(
+                        dst=ps2[0:P, 0:nsz],
+                        stationary=mT[0:ksz, k, 0:P],
+                        moving=wdn[0:ksz, k, n0 : n0 + nsz],
+                        accumulate=(k > 0),
+                    )
+                nisa.tensor_scalar(
+                    dst=y[0:P, n0 : n0 + nsz], data=ps2[0:P, 0:nsz], op0=nl.multiply, operand0=af_c
+                )
+            nisa.tensor_copy(dst=tok_s, src=tok_c)
+            if not defer_scatter:
+                scatter()
+
+        # Each expert's first chunk runs as static code, outside the dynamic loop over the rest,
+        # so the scheduler overlaps it with its neighbours (Task 007: -19..-23 %). Each trip of a
+        # dynamic loop is scheduled on its own, so the overlap across chunks is written out: a
+        # chunk's fetch is issued one chunk ahead, its scatter-add one chunk behind, and the next
+        # expert's gate/up weights load during the current expert (one rank, 16 local experts,
+        # 1,280-6,144 tokens: -16..-32 %). Past an expert's count a chunk holds padding slots only
+        # (weight 0, rows T..), which add nothing; the last prefetch of an expert reads idx's
+        # padding chunk.
+        load_gate_up(0)
+        load_down(0)
+        pending = False
+        for e in range(EL):
+            if e:
+                load_down(e)  # after expert e - 1's last down projection
+                if not prefetch_weights:
+                    load_gate_up(e)
+            if prefetch_weights and e + 1 < EL:
+                load_gate_up(e + 1)
+            cnt_d = nl.ndarray((1, 1), dtype=i32, buffer=sbuf)
             nisa.dma_copy(dst=cnt_d, src=nch[0:1, e : e + 1])
-            cnt = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+            cnt = nl.ndarray((1, 1), dtype=i32, buffer=sbuf)
             nisa.tensor_copy(dst=cnt, src=cnt_d)
             n_chunks = nisa.scalar_load(cnt)
 
-            def chunk(j: Any, e: int = e, wg: Any = wg, wdn: Any = wdn) -> None:
-                tok = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf)
-                if isinstance(j, int):  # a static chunk
-                    nisa.dma_copy(
-                        dst=tok, src=idx2[e * NCH + j : e * NCH + j + 1, 0:P].reshape((P, 1))
-                    )
-                else:
-                    nisa.dma_copy(
-                        dst=tok,
-                        src=idx2.ap(
-                            pattern=[[1, P], [1, 1]],
-                            offset=e * NCH * P,
-                            scalar_offset=j,
-                            indirect_dim=0,
-                        ),
-                    )
-                xs = nl.ndarray((P, D), dtype=nl.bfloat16, buffer=nl.sbuf)
-                tok_x = nl.ndarray(
-                    (P, 1), dtype=nl.int32, buffer=nl.sbuf
-                )  # padding slots: row T - 1
-                nisa.tensor_scalar(dst=tok_x, data=tok, op0=nl.minimum, operand0=T - 1)
-                nisa.dma_copy(
-                    dst=xs,
-                    src=x.ap([[D, P], [1, D]], offset=0, vector_offset=tok_x, indirect_dim=0),
-                )
-                addr = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf)
-                nisa.tensor_scalar(
-                    dst=addr, data=tok, op0=nl.multiply, operand0=EL, op1=nl.add, operand1=e
-                )
-                af = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
-                nisa.dma_copy(
-                    dst=af,
-                    src=aff.ap([[1, P], [1, 1]], offset=0, vector_offset=addr, indirect_dim=0),
-                )
+            def first(e: int = e) -> None:
+                if prefetch and NCH > 1:
+                    fetch(1, e, e * NCHX + 1)  # this expert's second chunk
 
-                xT = nl.ndarray((P, KD, P), dtype=nl.bfloat16, buffer=nl.sbuf)
-                for k in range(KD):
-                    tp = nl.ndarray((P, P), dtype=nl.bfloat16, buffer=nl.psum)
-                    nisa.nc_matmul(
-                        dst=tp,
-                        stationary=xs[0:P, k * P : (k + 1) * P],
-                        moving=ident,
-                        is_transpose=True,
-                    )
-                    nisa.tensor_copy(dst=xT[0:P, k, 0:P], src=tp)
+            # Expert e's first chunk is fetched here, after expert e - 1's dynamic loop. Fetched
+            # before that loop and read after it, the result came out wrong on the device, or the
+            # core stopped on a PSUM collision, even into a buffer the loop never touches; the
+            # simulator saw neither.
+            fetch(2 * (e % 2), e, e * NCHX)
+            chunk(2 * (e % 2), e, first, pending)
+            pending = defer_scatter
+            if NCH > 1:
 
-                h = nl.ndarray((P, 2 * H), dtype=nl.float32, buffer=nl.sbuf)
-                for n0 in range(0, 2 * H, PSUM_F):
-                    nsz = min(PSUM_F, 2 * H - n0)
-                    ps = nl.ndarray((P, PSUM_F), dtype=nl.float32, buffer=nl.psum)
-                    for k in range(KD):
-                        nisa.nc_matmul(
-                            dst=ps[0:P, 0:nsz],
-                            stationary=xT[0:P, k, 0:P],
-                            moving=wg[0:P, k, n0 : n0 + nsz],
-                            accumulate=(k > 0),
-                        )
-                    nisa.tensor_copy(dst=h[0:P, n0 : n0 + nsz], src=ps[0:P, 0:nsz])
+                def trip(j: Any, e: int = e) -> None:
+                    # chunk j from set 1; meanwhile chunk j + 1 into set 1 (prefetch), or chunk j
+                    # itself first (no prefetch)
+                    r = e * NCHX + (1 if prefetch else 0)
+                    chunk(1, e, lambda: fetch(1, e, r, j), defer_scatter)
 
-                g = nl.ndarray((P, H), dtype=nl.float32, buffer=nl.sbuf)
-                nisa.activation(dst=g, op=nl.gelu_apprx_tanh, data=h[0:P, 0:H], scale=1.0)
-                m = nl.ndarray((P, H), dtype=nl.bfloat16, buffer=nl.sbuf)
-                nisa.tensor_tensor(dst=m, data1=g, data2=h[0:P, H : 2 * H], op=nl.multiply)
-
-                mT = nl.ndarray((P, KH, P), dtype=nl.bfloat16, buffer=nl.sbuf)
-                for k in range(KH):
-                    ksz = min(P, H - k * P)
-                    tp2 = nl.ndarray((P, P), dtype=nl.bfloat16, buffer=nl.psum)
-                    nisa.nc_matmul(
-                        dst=tp2[0:ksz, 0:P],
-                        stationary=m[0:P, k * P : k * P + ksz],
-                        moving=ident,
-                        is_transpose=True,
-                    )
-                    nisa.tensor_copy(dst=mT[0:ksz, k, 0:P], src=tp2[0:ksz, 0:P])
-
-                y = nl.ndarray((P, D), dtype=nl.float32, buffer=nl.sbuf)
-                for n0 in range(0, D, PSUM_F):
-                    nsz = min(PSUM_F, D - n0)
-                    ps2 = nl.ndarray((P, PSUM_F), dtype=nl.float32, buffer=nl.psum)
-                    for k in range(KH):
-                        ksz = min(P, H - k * P)
-                        nisa.nc_matmul(
-                            dst=ps2[0:P, 0:nsz],
-                            stationary=mT[0:ksz, k, 0:P],
-                            moving=wdn[0:ksz, k, n0 : n0 + nsz],
-                            accumulate=(k > 0),
-                        )
-                    nisa.tensor_scalar(
-                        dst=y[0:P, n0 : n0 + nsz],
-                        data=ps2[0:P, 0:nsz],
-                        op0=nl.multiply,
-                        operand0=af,
-                    )
-
-                dst = out.ap([[D, P], [1, D]], offset=base * D, vector_offset=tok, indirect_dim=0)
-                nisa.dma_compute(dst=dst, srcs=[dst, y], reduce_op=nl.add)
-
-            # The first `static_chunks` chunks run outside the dynamic loop, so the scheduler can
-            # overlap them with the neighbouring experts' weight loads and chunks (one rank, 32
-            # local experts at 256-2,048 tokens: -19..-23 %; 2 chunks gain less). Past an expert's
-            # count a chunk holds padding slots only (weight 0, rows T..), which add nothing.
-            ns = min(static_chunks, NCH)
-            for j in range(ns):
-                chunk(j)
-            nl.fori_loop(ns, n_chunks, chunk)
+                nl.fori_loop(1, n_chunks, trip)
+        if pending:
+            scatter()
         if ncores == 1:  # LNC=1: the one core's sums are the result (rows T.. are padding)
             return out
         # Both cores' partial sums into the result: after a barrier, each core adds the two halves
         # for every other 128-row tile.
-        res = nl.ndarray((T, D), dtype=nl.bfloat16, buffer=nl.shared_hbm)
+        res = nl.ndarray((T, D), dtype=bf16, buffer=nl.shared_hbm)
         core_barrier(out, (0, 1))
         for r in range(core, T // P, 2):
-            a = nl.ndarray((P, D), dtype=nl.float32, buffer=nl.sbuf)
-            b = nl.ndarray((P, D), dtype=nl.float32, buffer=nl.sbuf)
+            a = nl.ndarray((P, D), dtype=f32, buffer=sbuf)
+            b = nl.ndarray((P, D), dtype=f32, buffer=sbuf)
             nisa.dma_copy(dst=a, src=out[r * P : (r + 1) * P, 0:D])
             nisa.dma_copy(dst=b, src=out[TP + r * P : TP + (r + 1) * P, 0:D])
-            sm = nl.ndarray((P, D), dtype=nl.bfloat16, buffer=nl.sbuf)
+            sm = nl.ndarray((P, D), dtype=bf16, buffer=sbuf)
             nisa.tensor_tensor(dst=sm, data1=a, data2=b, op=nl.add)
             nisa.dma_copy(dst=res[r * P : (r + 1) * P, 0:D], src=sm)
         return res
@@ -287,6 +364,8 @@ def routed_experts(x: Any, comb: Any, e_gu: Any, e_down: Any) -> Any:
     )
     pad = (tp + torch.arange(tp, device=dv, dtype=torch.int32) % P)[None, :].expand(el, tp)
     idx = torch.where(idx < 0, pad, idx).reshape(el, tp // P, P)
+    # One more chunk of padding per expert: the kernel prefetches a chunk past the expert's last.
+    idx = torch.cat([idx, (tp + torch.arange(P, device=dv, dtype=torch.int32)).expand(el, 1, P)], 1)
     nch = torch.ceil(counts.to(torch.float32) / P).to(torch.int32).reshape(1, el)
     aff = torch.cat([comb.to(torch.float32), torch.zeros(P, el, device=dv)]).reshape(-1, 1)
     return experts[(n,)](x.to(torch.bfloat16), idx, nch, aff, e_gu, e_down)[:t]

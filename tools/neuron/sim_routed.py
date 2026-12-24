@@ -5,7 +5,9 @@ token, a partial last chunk, every token on one expert, and random top-k routing
 Needs only the `nki` package (no torch, no NeuronCore):
 
   NEURON_LOGICAL_NC_CONFIG=2 python tools/neuron/sim_routed.py [case ...]   (or =1: the LNC=1 kernel;
-  SIM_STATIC_CHUNKS=0: every chunk in the dynamic loop)
+  SIM_PREFETCH=0, SIM_DEFER_SCATTER=0, SIM_PREFETCH_WEIGHTS=0, SIM_HWDGE_WEIGHTS=0: one of
+  _build_kernel's pipelining steps off; SIM_ROUTED_SRC=path: another copy of the module;
+  SIM_REAL=0: skip the two cases at the 26B-A4B's D 2816 and I 704)
 """
 
 from __future__ import annotations
@@ -21,8 +23,9 @@ import numpy as np
 
 os.environ.setdefault("NEURON_LOGICAL_NC_CONFIG", "2")
 P = 128
-SRC = (
-    Path(__file__).resolve().parents[2]
+SRC = Path(
+    os.environ.get("SIM_ROUTED_SRC")  # another copy of the kernel's module, for an A/B
+    or Path(__file__).resolve().parents[2]
     / "src"
     / "strands_decider"
     / "backends"
@@ -30,11 +33,21 @@ SRC = (
 )
 
 
+# Whether the module's kernel takes the padding chunk (Task 029 on; set SIM_PAD_CHUNK=0 for an older copy).
+PAD_CHUNK = os.environ.get("SIM_PAD_CHUNK", "1") != "0"
+
+
 def load_kernel():
     spec = importlib.util.spec_from_file_location("neuron_moe_nki_sim", SRC)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    return mod, mod._build_kernel(mod.lnc(), int(os.environ.get("SIM_STATIC_CHUNKS", "1")))  # noqa: SLF001
+    flags = {
+        f: os.environ[f"SIM_{f.upper()}"] != "0" for f in FLAGS if f"SIM_{f.upper()}" in os.environ
+    }
+    return mod, mod._build_kernel(mod.lnc(), **flags)  # noqa: SLF001
+
+
+FLAGS = ("prefetch", "defer_scatter", "prefetch_weights", "hwdge_weights")
 
 
 def gelu_tanh(x: np.ndarray) -> np.ndarray:
@@ -83,7 +96,11 @@ def inputs(comb: np.ndarray, x: np.ndarray) -> tuple[np.ndarray, ...]:
         idx[e, : len(rows)] = rows
     nch = np.ceil(counts / P).astype(np.int32).reshape(1, el)
     aff = np.concatenate([comb, np.zeros((P, el), np.float32)]).reshape(-1, 1)
-    return x, idx.reshape(el, t // P, P), nch, aff
+    idx = idx.reshape(el, t // P, P)
+    if PAD_CHUNK:  # one more chunk of padding per expert (the kernel prefetches past the last)
+        pad = np.broadcast_to(t + np.arange(P, dtype=np.int32), (el, 1, P))
+        idx = np.concatenate([idx, pad], axis=1)
+    return x, np.ascontiguousarray(idx), nch, aff
 
 
 def reference(x, comb, e_gu, e_down):
@@ -126,4 +143,6 @@ if __name__ == "__main__":
     cases = sys.argv[1:] or ["random", "edges", "one_expert", "empty"]
     ok = [run(c) for c in cases]
     ok += [run(c, t=384) for c in ("random", "edges")]  # an odd number of 128-row tiles
+    if os.environ.get("SIM_REAL", "1") != "0":  # the 26B-A4B's D and I (a partial last row tile)
+        ok += [run(c, t=384, d=2816, inter=704, el=4) for c in ("edges", "random")]
     sys.exit(0 if all(ok) else 1)
