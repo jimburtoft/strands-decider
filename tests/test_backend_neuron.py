@@ -352,11 +352,20 @@ def test_a_one_file_checkpoint_needs_no_index(ckpt, neuron, devices, tmp_path):
     state, questions = _prompt(ckpt)
     indexed = neuron().forward(state, questions)
     devices.release()
+    # The fixture's options (NKI joint attention from NKI_MIN, vision), so that both backends
+    # take the same attention path: only the index differs.
     b = NeuronBackend(
         str(one),
         tp=1,
         max_length=2048,
-        opts={"env": {"NEURON_RT_VISIBLE_CORES": str(FIRST_CORE)}, "applies_readout": False},
+        opts={
+            "env": {"NEURON_RT_VISIBLE_CORES": str(FIRST_CORE)},
+            "dtype": "bfloat16",
+            "applies_readout": False,
+            "nki_joint": True,
+            "nki_joint_min": NKI_MIN,
+            "vision": True,
+        },
     )
     try:
         assert _rel(indexed, b.forward(state, questions)) < SAME
