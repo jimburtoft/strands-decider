@@ -123,6 +123,7 @@ def _build_kernel(ncores: int = 2, static_chunks: int = 1) -> Any:
                             scalar_offset=j,
                             indirect_dim=0,
                         ),
+                        dge_mode=nisa.dge_mode.hwdge,
                     )
                 xs = nl.ndarray((P, D), dtype=nl.bfloat16, buffer=nl.sbuf)
                 tok_x = nl.ndarray(

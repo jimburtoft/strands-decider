@@ -246,6 +246,7 @@ def _build_kernel(ncores: int = 1) -> Any:
                             scalar_offset=j0,
                             indirect_dim=2,
                         ),
+                        dge_mode=nisa.dge_mode.hwdge,
                     )
                     vs = nl.ndarray((P, VR, D), dtype=nl.bfloat16, buffer=nl.sbuf)
                     nisa.dma_copy(
@@ -256,6 +257,7 @@ def _build_kernel(ncores: int = 1) -> Any:
                             scalar_offset=j0,
                             indirect_dim=1,
                         ),
+                        dge_mode=nisa.dge_mode.hwdge,
                     )
                     sh = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
                     nisa.tensor_copy(dst=sh, src=shift[0:P, nl.ds(j, 1)])
