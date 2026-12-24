@@ -34,7 +34,9 @@ def load_kernel():
     spec = importlib.util.spec_from_file_location("neuron_moe_nki_sim", SRC)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    return mod, mod._build_kernel(mod.lnc(), int(os.environ.get("SIM_STATIC_CHUNKS", "1")))  # noqa: SLF001
+    pt = int(os.environ.get("SIM_PER_TRIP", mod.PER_TRIP))
+    k = mod._build_kernel(mod.lnc(), int(os.environ.get("SIM_STATIC_CHUNKS", "1")), per_trip=pt)  # noqa: SLF001
+    return mod, (k, pt)
 
 
 def gelu_tanh(x: np.ndarray) -> np.ndarray:
@@ -102,13 +104,16 @@ def reference(x, comb, e_gu, e_down):
 def run(case: str, t: int = 256, d: int = 256, inter: int = 64, el: int = 4) -> bool:
     import nki
 
-    _, kernel = load_kernel()
+    _, (kernel, pt) = load_kernel()
     rng = np.random.default_rng(0)
     x = bf16(rng.standard_normal((t, d)).astype(np.float32) * 0.5)
     e_gu = bf16(rng.standard_normal((d, el, 2 * inter)).astype(np.float32) * 0.05)
     e_down = bf16(rng.standard_normal((el, inter, d)).astype(np.float32) * 0.05)
     comb = routing(case, t, el, rng)
     xs, idx, nch, aff = inputs(comb, x)
+    if pt > 1:  # routed_experts' padding chunks
+        pad = (t + np.arange(P, dtype=np.int32))[None, None, :].repeat(idx.shape[0], 0)
+        idx = np.concatenate([idx] + [pad] * (pt - 1), axis=1)
     t0 = time.time()
     got = np.asarray(nki.simulate(kernel)(xs, idx, nch, aff, e_gu, e_down), dtype=np.float32)[:t]
     want = reference(x, comb, e_gu, e_down)

@@ -27,6 +27,7 @@ P = 128
 PSUM_F = 512
 ROWS_MAX = 16384  # longest prompt find_nonzero_indices takes as one chunk (routed_experts)
 FNZ_CHUNK = 4096  # its chunk past that, at LNC=2
+PER_TRIP = 2  # chunks per trip of the kernel's dynamic loop (_build_kernel)
 _CACHE: dict[str, Any] = {}
 
 # NKI 0.8 (Neuron SDK 2.34) moved the LNC barrier to nki.lnc and deprecated nki.isa's. Resolved here,
@@ -47,7 +48,7 @@ def lnc() -> int:
     return int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))
 
 
-def _build_kernel(ncores: int = 2, static_chunks: int = 1) -> Any:
+def _build_kernel(ncores: int = 2, static_chunks: int = 1, per_trip: int = 2) -> Any:
     import nki
     import nki.isa as nisa
     import nki.language as nl
@@ -60,11 +61,14 @@ def _build_kernel(ncores: int = 2, static_chunks: int = 1) -> Any:
         unused slots of its last chunk (they gather row T - 1, weigh 0, and add to partial row
         T + slot, unique in the chunk); nch [1, EL] int32: chunks per expert; aff [(T+P)*EL, 1]
         float32: token t's weight for expert e at t*EL + e (0 for t >= T); wgu [D, EL, 2I]
-        (gate | up), wd [EL, I, D]: the model's layout. Returns [T, D] bf16."""
+        (gate | up), wd [EL, I, D]: the model's layout. Returns [T, D] bf16. idx holds
+        per_trip - 1 more chunks per expert than T has, all padding, so a trip may run past an
+        expert's count."""
         _, EL, I2 = wgu.shape
         inter = I2 // 2
         H = inter // ncores
-        NCH = idx.shape[1]
+        NCHX = idx.shape[1]  # chunk slots per expert, the padding chunks included
+        NCH = NCHX - (per_trip - 1)
         T = NCH * P
         TP, D = T + P, x.shape[1]
         KD = D // P
@@ -79,7 +83,7 @@ def _build_kernel(ncores: int = 2, static_chunks: int = 1) -> Any:
             nisa.dma_copy(dst=out[base + r * P : base + (r + 1) * P, 0:D], src=zero)
 
         ident = nl.shared_identity_matrix(P, dtype=nl.bfloat16)
-        idx2 = idx.reshape((EL * NCH, P))
+        idx2 = idx.reshape((EL * NCHX, P))
 
         row = EL * I2  # rows of wgu are EL * 2I apart
 
@@ -108,18 +112,18 @@ def _build_kernel(ncores: int = 2, static_chunks: int = 1) -> Any:
             nisa.tensor_copy(dst=cnt, src=cnt_d)
             n_chunks = nisa.scalar_load(cnt)
 
-            def chunk(j: Any, e: int = e, wg: Any = wg, wdn: Any = wdn) -> None:
+            def chunk(j: Any, e: int = e, wg: Any = wg, wdn: Any = wdn, extra: int = 0) -> None:
+                """Chunk j + extra of expert e (extra: its place in a trip of the loop)."""
                 tok = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf)
                 if isinstance(j, int):  # a static chunk
-                    nisa.dma_copy(
-                        dst=tok, src=idx2[e * NCH + j : e * NCH + j + 1, 0:P].reshape((P, 1))
-                    )
+                    r = e * NCHX + j + extra
+                    nisa.dma_copy(dst=tok, src=idx2[r : r + 1, 0:P].reshape((P, 1)))
                 else:
                     nisa.dma_copy(
                         dst=tok,
                         src=idx2.ap(
                             pattern=[[1, P], [1, 1]],
-                            offset=e * NCH * P,
+                            offset=(e * NCHX + extra) * P,
                             scalar_offset=j,
                             indirect_dim=0,
                         ),
@@ -213,7 +217,19 @@ def _build_kernel(ncores: int = 2, static_chunks: int = 1) -> Any:
             ns = min(static_chunks, NCH)
             for j in range(ns):
                 chunk(j)
-            nl.fori_loop(ns, n_chunks, chunk)
+            # The rest, per_trip chunks per trip: each trip of a dynamic loop is scheduled on its
+            # own, so with one chunk per trip a chunk's token gather, matmuls and scatter-add run
+            # one after another; independent chunks in one trip overlap one's DMAs with the
+            # other's matmuls. A trip past the expert's count holds padding slots only.
+            if per_trip == 1:
+                nl.fori_loop(ns, n_chunks, chunk)
+            else:
+
+                def trip(j: Any, e: int = e, wg: Any = wg, wdn: Any = wdn) -> None:
+                    for x in range(per_trip):
+                        chunk(j, e, wg, wdn, extra=x)
+
+                nl.fori_loop(ns, n_chunks, trip, step=per_trip)
         if ncores == 1:  # LNC=1: the one core's sums are the result (rows T.. are padding)
             return out
         # Both cores' partial sums into the result: after a barrier, each core adds the two halves
@@ -244,7 +260,7 @@ def _kernels() -> tuple[Any, Any]:
         from torch_neuronx.nki_hop import wrap_nki
 
         _CACHE["fnz"] = wrap_nki(nki.jit()(find_nonzero_indices))
-        _CACHE["experts"] = wrap_nki(_build_kernel(lnc()))
+        _CACHE["experts"] = wrap_nki(_build_kernel(lnc(), per_trip=PER_TRIP))
     return _CACHE["fnz"], _CACHE["experts"]
 
 
@@ -287,6 +303,9 @@ def routed_experts(x: Any, comb: Any, e_gu: Any, e_down: Any) -> Any:
     )
     pad = (tp + torch.arange(tp, device=dv, dtype=torch.int32) % P)[None, :].expand(el, tp)
     idx = torch.where(idx < 0, pad, idx).reshape(el, tp // P, P)
+    if PER_TRIP > 1:  # padding chunks, so that the kernel's last trip may run past the table
+        extra = (tp + torch.arange(P, device=dv, dtype=torch.int32))[None, None, :]
+        idx = torch.cat([idx, extra.expand(el, PER_TRIP - 1, P)], dim=1)
     nch = torch.ceil(counts.to(torch.float32) / P).to(torch.int32).reshape(1, el)
     aff = torch.cat([comb.to(torch.float32), torch.zeros(P, el, device=dv)]).reshape(-1, 1)
     return experts[(n,)](x.to(torch.bfloat16), idx, nch, aff, e_gu, e_down)[:t]
