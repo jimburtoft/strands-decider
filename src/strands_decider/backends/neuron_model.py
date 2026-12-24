@@ -945,7 +945,12 @@ class Rank:
         # The split pass (long states) runs the state's attention with the NKI flash kernel.
         self.nki_state = bool(opts.get("nki_state", True)) and self.on_neuron
         # Routed experts (neuron_moe_nki) on packed prompts of at least this many tokens; 0: off.
+        # Off from moe_routed_max_world ranks on (opts; neuron.load_backend sets 64 by default):
+        # there each rank holds two of the 26B-A4B's 128 experts, and the dense path over them is
+        # cheaper than the routed kernel's fixed cost.
         self.moe_routed_min = int(opts.get("moe_routed_min", 0)) if self.on_neuron else 0
+        if world >= int(opts.get("moe_routed_max_world", 1 << 30)):
+            self.moe_routed_min = 0
         if self.moe_routed_min:
             from .neuron_moe_nki import _kernels
 

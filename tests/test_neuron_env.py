@@ -568,3 +568,21 @@ def test_the_compiler_flags_follow_the_base_model(tmp_path, monkeypatch, base, e
         monkeypatch.setenv(k, v)
     opts = neuron.load_backend(str(tmp_path), compile=False).opts
     assert opts["env"].get("NEURON_CC_FLAGS") == want
+
+
+@pytest.mark.parametrize(
+    ("value", "want"),
+    [(None, neuron.ROUTED_MAX_WORLD), ("32", 32), ("0", None)],
+)
+def test_the_routed_experts_stop_at_a_world_size(monkeypatch, value, want) -> None:
+    """STRANDS_NEURON_MOE_ROUTED_MAX_WORLD reaches the workers (64 unless set; 0: no limit)."""
+    monkeypatch.setattr(neuron, "NeuronBackend", _Stub)
+    monkeypatch.setenv("STRANDS_NEURON_TP", "2")
+    monkeypatch.setenv("STRANDS_NEURON_MOE_ROUTED", "768")
+    if value is None:
+        monkeypatch.delenv("STRANDS_NEURON_MOE_ROUTED_MAX_WORLD", raising=False)
+    else:
+        monkeypatch.setenv("STRANDS_NEURON_MOE_ROUTED_MAX_WORLD", value)
+    opts = neuron.load_backend("unused", compile=False).opts
+    assert opts["moe_routed_min"] == 768
+    assert opts.get("moe_routed_max_world") == want

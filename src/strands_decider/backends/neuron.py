@@ -58,6 +58,9 @@ _DEFAULT_TP = 16
 # E4B, 4 cores, LNC=2, packing off, JevBench 1 then 30 questions then Typed Decisions: 17.9 GB of
 # host memory per rank with glibc's default, 8.2 GB with this; requests per second unchanged.
 MMAP_THRESHOLD = 1 << 20
+# Tensor-parallel ranks from which a mixture of experts keeps the dense-masked experts whatever
+# STRANDS_NEURON_MOE_ROUTED says (STRANDS_NEURON_MOE_ROUTED_MAX_WORLD).
+ROUTED_MAX_WORLD = 64
 CC_FLAGS = "--tensorizer-options='--enable-ccop-compute-overlap --cc-pipeline-tiling-factor=2'"
 
 
@@ -1193,6 +1196,13 @@ def load_backend(
         opts["host_blas_threads"] = int(v)
     if v := os.environ.get("STRANDS_NEURON_MOE_ROUTED"):
         opts["moe_routed_min"] = int(v)
+    # ...except from this many ranks (STRANDS_NEURON_MOE_ROUTED_MAX_WORLD; 0: no limit), where the
+    # dense-masked experts are faster: the 26B-A4B at 1 x 64 (LNC=2), JevBench 30 questions 111 ms
+    # at the median with the routed kernel off against 120 from 768 tokens, Typed 35 against 41,
+    # one question the same (docs/inference.md).
+    w = int(os.environ.get("STRANDS_NEURON_MOE_ROUTED_MAX_WORLD", ROUTED_MAX_WORLD))
+    if w:
+        opts["moe_routed_max_world"] = w
     # STRANDS_NEURON_PORT (the old process-group port) is ignored: the ranks meet through a file.
     if v := os.environ.get("STRANDS_NEURON_VISION"):
         opts["vision"] = v == "1"
