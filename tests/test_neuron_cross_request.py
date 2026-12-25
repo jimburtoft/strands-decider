@@ -406,6 +406,60 @@ def test_forward_many_waits_for_the_device_until_its_deadline_and_stops_on_close
     assert not b.calls
 
 
+class _CountingLock:
+    """A lock that records which thread took it each time."""
+
+    def __init__(self):
+        self._lock, self.takers = threading.Lock(), []
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        got = self._lock.acquire(blocking, timeout)
+        if got:
+            self.takers.append(threading.get_ident())
+        return got
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+
+
+def test_forward_many_takes_the_device_once_and_never_discards_its_passes() -> None:
+    """forward_many takes the device once for the whole call, so a deadline can only stop it
+    before its first pass: it never runs some passes and then raises EngineBusy on a later one,
+    discarding them. Here its two pass groups ([0, 1], [2]) and an unpacked request take 0.6 s
+    against a 0.15 s deadline, and another caller asks for the device during the first pass: every
+    request gets its rows, the lock is taken once by forward_many, and the other caller's pass runs
+    after all of forward_many's, not between them."""
+    b = _FakeBackend(k=2, pass_s=0.2)
+    b._lock = lock = _CountingLock()
+    big = ([5] * 10, [[6]] * 200)  # more questions than a row bucket: not packable, own passes
+    reqs = [*_requests()[:2], big, _requests()[2]]
+    other: dict = {}
+
+    def cut_in():
+        time.sleep(0.05)  # forward_many is in its first pass
+        other["rows"] = b.forward([7] * 20, [[8] * 4])
+
+    th = threading.Thread(target=cut_in)
+    th.start()
+    t0 = time.monotonic()
+    me = threading.get_ident()
+    out = b.forward_many(reqs, deadline=t0 + 0.15)
+    th.join()
+    for (state, qs), got in zip(reqs, out, strict=True):
+        np.testing.assert_array_equal(got, _want(state, qs))
+    assert lock.takers.count(me) == 1 and lock.takers[0] == me
+    assert len(b.calls) >= 4 and int(b.calls[-1]["questions"]) == 1  # the other caller's, last
+    np.testing.assert_array_equal(other["rows"], _want([7] * 20, [[8] * 4]))
+    b.close()
+
+
 def test_close_releases_the_requests_of_the_running_pass() -> None:
     """close() during a packed pass: its callers fail at once with the closed error instead of
     waiting for the pass (bounded only by the ranks' own timeout)."""

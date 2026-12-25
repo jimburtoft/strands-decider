@@ -656,34 +656,36 @@ class NeuronBackend:
         """`forward` of each (state, questions) text request, packing consecutive requests that
         fit together (at most max_requests_per_pass, pack_max_tokens tokens) into one pass each.
         Each request's rows are what `forward` gives it alone, up to rounding. The passes run in
-        this thread, each taking the device as `forward` does: waited for until `deadline`
-        (time.monotonic(); None: no bound), then EngineBusy; RuntimeError once closed."""
+        this thread, under one hold of the device for the whole call: waited for until `deadline`
+        (time.monotonic(); None: no bound), then EngineBusy before any pass runs, so a call never
+        runs some passes and then discards them; RuntimeError once closed."""
         out: list[np.ndarray | None] = [None] * len(requests)
         can = [self.max_requests_per_pass > 1 and self._packable(s, q) for s, q in requests]
         timings: dict[str, float] = {}
         i = 0
-        while i < len(requests):
-            if not can[i]:
-                out[i] = self._forward_alone(*requests[i], deadline=deadline)
-                for k, v in self.last_timings.items():
-                    timings[k] = timings.get(k, 0.0) + v
-                i += 1
-                continue
-            j = i
-            while j < len(requests) and can[j]:
-                j += 1
-            run = list(range(i, j))
-            sizes = [(len(s) + sum(map(len, q)), len(q)) for s, q in (requests[k] for k in run)]
-            for grp in pass_groups(
-                sizes, self.max_requests_per_pass, self.pack_max_tokens, self.row_buckets[-1]
-            ):
-                with self._device(deadline):
-                    hidden, t = self._run_packed([requests[run[g]] for g in grp])
-                for k, v in t.items():
-                    timings[k] = timings.get(k, 0.0) + v
-                for g, h in zip(grp, hidden, strict=True):
-                    out[run[g]] = self.readout(h) if self.applies_readout else h
-            i = j
+        with self._device(deadline):
+            while i < len(requests):
+                if not can[i]:
+                    hidden, t = self._passes_alone(*requests[i])
+                    out[i] = self.readout(hidden) if self.applies_readout else hidden
+                    for k, v in t.items():
+                        timings[k] = timings.get(k, 0.0) + v
+                    i += 1
+                    continue
+                j = i
+                while j < len(requests) and can[j]:
+                    j += 1
+                run = list(range(i, j))
+                sizes = [(len(s) + sum(map(len, q)), len(q)) for s, q in (requests[k] for k in run)]
+                for grp in pass_groups(
+                    sizes, self.max_requests_per_pass, self.pack_max_tokens, self.row_buckets[-1]
+                ):
+                    hidden_rows, t = self._run_packed([requests[run[g]] for g in grp])
+                    for k, v in t.items():
+                        timings[k] = timings.get(k, 0.0) + v
+                    for g, h in zip(grp, hidden_rows, strict=True):
+                        out[run[g]] = self.readout(h) if self.applies_readout else h
+                i = j
         self._set_timings(timings)
         return [x for x in out if x is not None]
 
@@ -855,32 +857,42 @@ class NeuronBackend:
         t_img = time.time()
         pixels = self._image_inputs(images) if images else None
         t_img = time.time() - t_img
-        rows: list[np.ndarray] = []
-        timings: dict[str, float] = {}
         with self._device(deadline):
-            room = self.question_buckets[-1]
-            if len(state) <= self.joint_max:
-                room = min(room, self.token_buckets[-1] - len(state))
-            key = None  # the request's images: encoded on its first pass, reused by the others
-            for run in passes(questions, room, self.row_buckets[-1]):
-                batch = self._pack(state, [questions[i] for i in run])
-                if pixels is not None:
-                    batch["images"] = self._image_batch(pixels, images, len(batch["ids"]))
-                    if key is None:
-                        key = self._req + 1  # this pass's id (_run), unique per request
-                    else:
-                        # The ranks keep the first pass's soft tokens: no pixels resent.
-                        batch["images"].update(pixels=None, positions=None)
-                    batch["images"]["key"] = key
-                out, t = self._run(batch)
-                rows.extend(out[: len(run)])
-                for k, v in t.items():
-                    timings[k] = timings.get(k, 0.0) + v
+            hidden, timings = self._passes_alone(state, questions, images, pixels)
         if images:
             timings["image_inputs_s"] = t_img
         self._set_timings(timings)
-        hidden = np.stack(rows).astype(np.float32)
         return self.readout(hidden) if self.applies_readout else hidden
+
+    def _passes_alone(
+        self,
+        state: list[int],
+        questions: list[list[int]],
+        images: Sequence[RenderedImage] = (),
+        pixels: dict[str, Any] | None = None,
+    ) -> tuple[np.ndarray, dict[str, float]]:
+        """The request's own passes (the device held): its hidden rows, float32, and timings."""
+        rows: list[np.ndarray] = []
+        timings: dict[str, float] = {}
+        room = self.question_buckets[-1]
+        if len(state) <= self.joint_max:
+            room = min(room, self.token_buckets[-1] - len(state))
+        key = None  # the request's images: encoded on its first pass, reused by the others
+        for run in passes(questions, room, self.row_buckets[-1]):
+            batch = self._pack(state, [questions[i] for i in run])
+            if pixels is not None:
+                batch["images"] = self._image_batch(pixels, images, len(batch["ids"]))
+                if key is None:
+                    key = self._req + 1  # this pass's id (_run), unique per request
+                else:
+                    # The ranks keep the first pass's soft tokens: no pixels resent.
+                    batch["images"].update(pixels=None, positions=None)
+                batch["images"]["key"] = key
+            out, t = self._run(batch)
+            rows.extend(out[: len(run)])
+            for k, v in t.items():
+                timings[k] = timings.get(k, 0.0) + v
+        return np.stack(rows).astype(np.float32), timings
 
     def _image_inputs(self, images: Sequence[RenderedImage]) -> dict[str, Any]:
         """The vision tower's inputs: each image's pixels (`image_pixels`) through Gemma 4's image
