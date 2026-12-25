@@ -879,7 +879,8 @@ class Rank:
         self.names = WEIGHT_NAMES + (MOE_NAMES if self.top_k else ())
         self._fns: dict[Any, Any] = {}
         self.compile_s: dict[str, float] = {}
-        # The last image request's soft tokens (_image_rows), for its later passes.
+        # The running image request's soft tokens (_image_rows), for its later passes; dropped
+        # after its last pass (forward).
         self._soft_key: Any = None
         self._soft: Any = None
 
@@ -956,7 +957,21 @@ class Rank:
         return f
 
     def forward(self, batch: dict[str, np.ndarray]) -> tuple[np.ndarray | None, dict[str, float]]:
-        """One packed pass; returns the final-norm rows (rank 0) and timings."""
+        """One packed pass; returns the final-norm rows (rank 0) and timings. The rank keeps an
+        image request's soft tokens only after a pass of it that is not its last
+        (images["last"] false); after any other pass, or one that fails, it holds none, so no
+        request's image embeddings stay on the device past the request."""
+        imgs: Any = batch.get("images")
+        try:
+            out = self._forward(batch)
+        except BaseException:
+            self._soft_key = self._soft = None
+            raise
+        if imgs is None or imgs.get("last", True):
+            self._soft_key = self._soft = None
+        return out
+
+    def _forward(self, batch: dict[str, np.ndarray]) -> tuple[np.ndarray | None, dict[str, float]]:
         import torch
 
         dev = self.device
@@ -1057,8 +1072,8 @@ class Rank:
         """Every image's soft tokens [N, D] in prompt order, from the vision tower (one image at a
         time: each padded to the processor's fixed patch count, so one graph shape). A request
         whose questions take several passes encodes its images on the first (imgs["key"], the
-        request's id); its later passes send no pixels and reuse those soft tokens. Only the last
-        request's are kept."""
+        request's id); its later passes send no pixels and reuse those soft tokens. They are kept
+        only until the request's last pass (forward)."""
         if self.vision is None:
             raise ValueError("this rank has no vision tower")
         key = imgs.get("key")
