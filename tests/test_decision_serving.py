@@ -95,6 +95,35 @@ def test_the_engine_answers_as_the_core_does(ckpt):
         assert engine.evaluate(req) == want
 
 
+def test_a_backend_without_the_optional_members_still_serves(ckpt, monkeypatch):
+    """An out-of-tree backend that implements only the core's `forward`, `takes_images` and
+    `describe` (none of DecisionBackend's `default_concurrency` or `takes_deadline`): the engine
+    loads it with one request at a time, calls `forward` without a deadline, and answers as the
+    core does."""
+    from strands_decider.backends import transformers as tb
+
+    real = tb.load_backend(str(ckpt), device="cpu")
+    calls: list = []
+
+    class _Minimal:
+        takes_images = True
+
+        def forward(self, state, questions, images=()):
+            calls.append(len(questions))
+            return real.forward(state, questions, images)
+
+        def describe(self):
+            return {"backend": "minimal", "device": "cpu", "dtype": "float32"}
+
+    monkeypatch.setattr(tb, "load_backend", lambda *a, **k: _Minimal())
+    engine = load_decision_engine(str(ckpt), device="cpu", model_name="t")
+    assert engine.max_concurrency == 1
+    req = Request.model_validate(request())
+    args = (engine.tokenizer, engine.weight, engine.config, real)
+    want = SystemOneResponse.model_validate(evaluate(req, *args, model_name="t"))
+    assert engine.evaluate(req) == want and calls
+
+
 def test_serve_answers_a_model_checkpoint(ckpt):
     with TestClient(server.create_app(str(ckpt), device="cpu", model_name="tiny")) as client:
         health = client.get("/health").json()
