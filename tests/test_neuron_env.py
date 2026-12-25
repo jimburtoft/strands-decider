@@ -572,10 +572,10 @@ def test_the_compiler_flags_follow_the_base_model(tmp_path, monkeypatch, base, e
 
 @pytest.mark.parametrize(
     ("value", "want"),
-    [(None, neuron.ROUTED_MAX_WORLD), ("32", 32), ("0", None)],
+    [(None, None), ("64", 64), ("32", 32), ("0", None)],
 )
 def test_the_routed_experts_stop_at_a_world_size(monkeypatch, value, want) -> None:
-    """STRANDS_NEURON_MOE_ROUTED_MAX_WORLD reaches the workers (64 unless set; 0: no limit)."""
+    """STRANDS_NEURON_MOE_ROUTED_MAX_WORLD reaches the workers (no limit unless set; 0: none)."""
     monkeypatch.setattr(neuron, "NeuronBackend", _Stub)
     monkeypatch.setenv("STRANDS_NEURON_TP", "2")
     monkeypatch.setenv("STRANDS_NEURON_MOE_ROUTED", "768")

@@ -59,8 +59,9 @@ _DEFAULT_TP = 16
 # host memory per rank with glibc's default, 8.2 GB with this; requests per second unchanged.
 MMAP_THRESHOLD = 1 << 20
 # Tensor-parallel ranks from which a mixture of experts keeps the dense-masked experts whatever
-# STRANDS_NEURON_MOE_ROUTED says (STRANDS_NEURON_MOE_ROUTED_MAX_WORLD).
-ROUTED_MAX_WORLD = 64
+# STRANDS_NEURON_MOE_ROUTED says (STRANDS_NEURON_MOE_ROUTED_MAX_WORLD); 0: no such limit. Since the
+# routed kernel pipelines its chunks, it wins at 64 ranks too from 1,024 tokens (docs/inference.md).
+ROUTED_MAX_WORLD = 0
 CC_FLAGS = "--tensorizer-options='--enable-ccop-compute-overlap --cc-pipeline-tiling-factor=2'"
 
 
@@ -1196,10 +1197,8 @@ def load_backend(
         opts["host_blas_threads"] = int(v)
     if v := os.environ.get("STRANDS_NEURON_MOE_ROUTED"):
         opts["moe_routed_min"] = int(v)
-    # ...except from this many ranks (STRANDS_NEURON_MOE_ROUTED_MAX_WORLD; 0: no limit), where the
-    # dense-masked experts are faster: the 26B-A4B at 1 x 64 (LNC=2), JevBench 30 questions 111 ms
-    # at the median with the routed kernel off against 120 from 768 tokens, Typed 35 against 41,
-    # one question the same (docs/inference.md).
+    # ...except from this many ranks (STRANDS_NEURON_MOE_ROUTED_MAX_WORLD; 0, the default: no
+    # limit), for a layout where the dense-masked experts are faster at every length.
     w = int(os.environ.get("STRANDS_NEURON_MOE_ROUTED_MAX_WORLD", ROUTED_MAX_WORLD))
     if w:
         opts["moe_routed_max_world"] = w
