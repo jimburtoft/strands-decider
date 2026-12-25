@@ -498,6 +498,65 @@ def test_a_multi_pass_image_request_encodes_its_images_once(tmp_path, monkeypatc
         assert len(sent) == len(questions) > 1
         assert sent[0]["pixels"] is not None
         assert all(s["pixels"] is None and s["key"] == sent[0]["key"] for s in sent[1:])
+        assert [s["last"] for s in sent] == [False] * (len(sent) - 1) + [True]
         np.testing.assert_allclose(many, one, rtol=1e-5, atol=1e-5)
+    finally:
+        b.close()
+
+
+def test_a_rank_holds_no_soft_tokens_after_an_image_request(tmp_path, monkeypatch) -> None:
+    """The rank keeps a request's soft tokens between its passes and drops them after its last
+    one: after a one-pass and a multi-pass image request it holds none, and a later pass that
+    tries to reuse them raises. A request whose second pass fails leaves none either. One CPU
+    rank (neuron_model.Rank) behind the backend, as above."""
+    from strands_decider.backends import neuron
+    from strands_decider.backends.neuron_model import Rank
+
+    _stub_ranks(monkeypatch)
+    path = _vision_ckpt(tmp_path)
+    b = neuron.NeuronBackend(
+        str(path), tp=1, compile=False, opts={"vision": True, "applies_readout": False}
+    )
+    opts = {"device": "cpu", "dtype": "float32", "compile": False, "max_positions": 8192}
+    rank = Rank(str(path), 1, 0, {**opts, "vision": True})
+    held: list = []
+    fail_at: list = []
+
+    def run(batch):
+        b._req += 1
+        if fail_at and len(held) == fail_at[0]:
+            # a failing pass: the rank raises inside its forward (after the first pass encoded)
+            batch = {**batch, "ids": None}
+        try:
+            with torch.no_grad():
+                return rank.forward(batch)
+        finally:
+            held.append(rank._soft is not None)
+
+    b._run = run
+    try:
+        rendered = render(
+            Request.model_validate(request([image_b64(64, 48)])), load_tokenizer(path)
+        )
+        state = list(rendered.state_ids)
+        questions = [list(q.question_ids) for q in rendered.questions.values()]
+        b.forward(state, questions, rendered.images)
+        assert held == [False] and rank._soft is None and rank._soft_key is None
+        held.clear()
+        b.row_buckets = (1,)  # one question per pass
+        b.forward(state, questions, rendered.images)
+        assert held == [True] * (len(questions) - 1) + [False]
+        assert rank._soft is None and rank._soft_key is None
+        # The request's key is gone: a pass that reuses it raises.
+        stale = b._pack(state, questions[:1])
+        imgs = b._image_batch(b._image_inputs(rendered.images), rendered.images, len(stale["ids"]))
+        stale["images"] = {**imgs, "pixels": None, "positions": None, "key": b._req, "last": True}
+        with pytest.raises(ValueError, match="no soft tokens"):
+            rank.forward(stale)
+        held.clear()
+        fail_at.append(1)
+        with pytest.raises(Exception):  # noqa: B017
+            b.forward(state, questions, rendered.images)
+        assert held == [True, False] and rank._soft is None
     finally:
         b.close()

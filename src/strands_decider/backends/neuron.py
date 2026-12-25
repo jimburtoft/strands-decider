@@ -973,7 +973,8 @@ class NeuronBackend:
         if len(state) <= self.joint_max:
             room = min(room, self.token_buckets[-1] - len(state))
         key = None  # the request's images: encoded on its first pass, reused by the others
-        for run in passes(questions, room, self.row_buckets[-1]):
+        runs = passes(questions, room, self.row_buckets[-1])
+        for n, run in enumerate(runs):
             if self._closed:  # close() between two of the request's passes
                 raise self._closed_error()
             batch = self._pack(state, [questions[i] for i in run])
@@ -984,7 +985,8 @@ class NeuronBackend:
                 else:
                     # The ranks keep the first pass's soft tokens: no pixels resent.
                     batch["images"].update(pixels=None, positions=None)
-                batch["images"]["key"] = key
+                # After the request's last pass the ranks drop its soft tokens.
+                batch["images"].update(key=key, last=n == len(runs) - 1)
             out, t = self._run(batch)
             rows.extend(out[: len(run)])
             for k, v in t.items():
