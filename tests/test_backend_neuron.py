@@ -669,9 +669,20 @@ def test_kv_shared_layers_ignore_their_own_keys(layout, ckpt, neuron, devices, t
     (copy / "model.safetensors.index.json").write_text(json.dumps(index))
 
     def make():
-        env = {"NEURON_RT_VISIBLE_CORES": str(FIRST_CORE)}
+        # The fixture's options (NKI joint attention from NKI_MIN, vision), so that both backends
+        # take the same attention path: only the KV-shared layers' unused weights differ.
         b = NeuronBackend(
-            str(copy), tp=1, max_length=2048, opts={"env": env, "applies_readout": False}
+            str(copy),
+            tp=1,
+            max_length=2048,
+            opts={
+                "env": {"NEURON_RT_VISIBLE_CORES": str(FIRST_CORE)},
+                "dtype": "bfloat16",
+                "applies_readout": False,
+                "nki_joint": True,
+                "nki_joint_min": NKI_MIN,
+                "vision": True,
+            },
         )
         return b, b.close
 
