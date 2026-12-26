@@ -315,7 +315,7 @@ def test_fresh_backends_agree_bit_for_bit(ckpt, neuron, devices):
     same rows, to the bit: the fixture's and STRANDS_NEURON_FRESH_LOADS (default 6) more at 12
     host threads. A rank whose first MKL vector-math call raced (neuron_model.host_threads)
     built a cos table off by one bf16 at ~1.5 % of one thread's chunk, and every pass of that
-    backend that read those positions differed (Task 031: 1 load in ~300 at 4 threads; at 12,
+    backend that read those positions differed (measured: 1 load in ~300 at 4 threads; at 12,
     1 in ~35 for the tables, which this compares directly)."""
     state, questions = _prompt(ckpt)
     want = neuron().forward(state, questions)
