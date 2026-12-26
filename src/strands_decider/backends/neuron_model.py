@@ -149,7 +149,7 @@ def host_threads(n: int) -> None:
     several OpenMP threads, about 1 process in 100 at 4 threads (1 in 10 at 12; torch 2.14, MKL
     2024.2) computes one thread's chunk at VML's reduced accuracy. A rank's first VML call is its
     rope tables' cos: that chunk's values then round to a neighbouring bf16 at ~1.5 % of its
-    elements, and every pass of that backend gives different rows (Task 031)."""
+    elements, and every pass of that backend gives different rows."""
     import torch
 
     torch.set_num_threads(1)

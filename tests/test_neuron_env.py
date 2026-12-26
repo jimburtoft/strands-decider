@@ -31,7 +31,7 @@ def test_threads_reach_the_workers(monkeypatch, value, threads) -> None:
 def test_a_rank_process_warms_mkl_on_one_thread_first(monkeypatch) -> None:
     """host_threads makes its call into MKL's vector math (VML) on one thread, then sets the
     rank's thread count: a process's first VML call on several threads can compute one
-    thread's chunk at reduced accuracy (Task 031), and a rank's first is its rope tables' cos."""
+    thread's chunk at reduced accuracy, and a rank's first is its rope tables' cos."""
     import torch
 
     from strands_decider.backends.neuron_model import host_threads
