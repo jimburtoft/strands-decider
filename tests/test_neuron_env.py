@@ -28,6 +28,37 @@ def test_threads_reach_the_workers(monkeypatch, value, threads) -> None:
     assert backend.opts.get("threads") == threads
 
 
+def test_a_rank_process_warms_mkl_on_one_thread_first(monkeypatch) -> None:
+    """host_threads makes its call into MKL's vector math (VML) on one thread, then sets the
+    rank's thread count: a process's first VML call on several threads can compute one
+    thread's chunk at reduced accuracy (Task 031), and a rank's first is its rope tables' cos."""
+    import torch
+
+    from strands_decider.backends.neuron_model import host_threads
+
+    calls: list[tuple[str, int]] = []
+    threads = {"n": torch.get_num_threads()}
+    real_set, real_cos = torch.set_num_threads, torch.Tensor.cos
+
+    def set_threads(n: int) -> None:
+        threads["n"] = n
+        calls.append(("threads", n))
+        real_set(n)
+
+    def cos(x: torch.Tensor) -> torch.Tensor:
+        calls.append(("cos", threads["n"]))
+        return real_cos(x)
+
+    before = torch.get_num_threads()
+    monkeypatch.setattr(torch, "set_num_threads", set_threads)
+    monkeypatch.setattr(torch.Tensor, "cos", cos)
+    try:
+        host_threads(7)
+    finally:
+        real_set(before)
+    assert calls == [("threads", 1), ("cos", 1), ("threads", 7)], calls
+
+
 def test_fine_buckets(monkeypatch) -> None:
     """STRANDS_NEURON_BUCKETS=fine reaches the backend; the fine list pads a 5,000-token joint
     prompt to 5,120 (as the default does) and a 6,300-token one to 6,400 (default: 7,168)."""
