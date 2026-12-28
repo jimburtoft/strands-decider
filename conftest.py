@@ -17,8 +17,9 @@ os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 # The Neuron kernel tests that open a NeuronCore in the pytest process itself (IN_PROCESS: they
 # open neuron:0) hold that core until the process exits, and the backend tests' ranks take up to
-# four cores from the first one in STRANDS_NEURON_CORES (default 0), or STRANDS_NEURON_TP for the
-# real-checkpoint test. So that neither waits on the other in any test order:
+# four cores from the first one in STRANDS_NEURON_CORES (default 0, also when it is empty), or
+# STRANDS_NEURON_TP for the real-checkpoint test. So that neither waits on the other in any test
+# order:
 # - the kernel tests take the core just past those (first + max(4, STRANDS_NEURON_TP)) when the
 #   instance has it (counted at LNC=2 unless NEURON_LOGICAL_NC_CONFIG says otherwise), else the
 #   first one;
@@ -43,7 +44,7 @@ def _logical_cores() -> int:
 
 
 if "NEURON_RT_VISIBLE_CORES" not in os.environ:
-    first = int(os.environ.get("STRANDS_NEURON_CORES", "0").split("-")[0].split(",")[0])
+    first = int((os.environ.get("STRANDS_NEURON_CORES") or "0").split("-")[0].split(",")[0])
     past = first + max(BACKEND_CORES, int(os.environ.get("STRANDS_NEURON_TP") or 0))
     os.environ["NEURON_RT_VISIBLE_CORES"] = str(past if past < _logical_cores() else first)
 

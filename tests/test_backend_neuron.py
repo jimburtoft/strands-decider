@@ -104,7 +104,7 @@ LAYOUTS = {
 }
 FLOAT32 = 5e-3  # float32 on the device against float32 on the CPU (4.3e-4 on the CPU alone)
 SAME = 1e-3  # one device graph, the same token positions: only masked keys differ
-FIRST_CORE = int(os.environ.get("STRANDS_NEURON_CORES", "0").split("-")[0])
+FIRST_CORE = int((os.environ.get("STRANDS_NEURON_CORES") or "0").split("-")[0].split(",")[0])
 NKI_MIN = 128  # the neuron fixture's nki_joint_min: every bf16 pass takes NKI joint attention
 IMAGES = [image_b64(64, 48)]
 
@@ -312,16 +312,17 @@ def test_the_split_pass_agrees_with_the_joint_one(ckpt, cpu, neuron):
 
 def test_fresh_backends_agree_bit_for_bit(ckpt, neuron, devices):
     """Fresh backends on the same checkpoint and options build the same rope tables and give the
-    same rows, to the bit: the fixture's and STRANDS_NEURON_FRESH_LOADS (default 6) more at 12
-    host threads. A rank whose first MKL vector-math call raced (neuron_model.host_threads)
-    built a cos table off by one bf16 at ~1.5 % of one thread's chunk, and every pass of that
-    backend that read those positions differed (1 load in ~300 at 4 threads; at 12, 1 in ~35 for
-    the tables, which this compares directly)."""
+    same rows, to the bit: the fixture's and STRANDS_NEURON_FRESH_LOADS (default 2; more to
+    hunt) more at 12 host threads. A rank whose first MKL vector-math call raced
+    (neuron_model.host_threads) built a cos table off by one bf16 at ~1.5 % of one thread's
+    chunk, and every pass of that backend that read those positions differed (1 load in ~300 at
+    4 threads; at 12, 1 in ~35 for the tables, which this compares directly). A CPU test
+    (tests/test_neuron_env.py) checks that the warm-up runs; this one only spot-checks it."""
     state, questions = _prompt(ckpt)
     want = neuron().forward(state, questions)
     tables = neuron().stats()[0]["rope_md5"]
     devices.release()
-    for i in range(int(os.environ.get("STRANDS_NEURON_FRESH_LOADS", "6"))):
+    for i in range(int(os.environ.get("STRANDS_NEURON_FRESH_LOADS") or "2")):
         b = neuron(threads=12)
         got, st = b.forward(state, questions), b.stats()
         devices.release()
@@ -468,9 +469,11 @@ class TestRealCheckpoint:
         """The first 20 text lines of the checkpoint's golden_vectors.jsonl against the conformance
         bounds (tests/core_conformance.py); a smoke test, not the 1,000-question check. Runs on
         STRANDS_NEURON_TP cores (load_backend's default for the checkpoint) from
-        STRANDS_NEURON_CORES."""
+        STRANDS_NEURON_CORES, or from core 0 when that is unset: the ranks would otherwise inherit
+        the single core conftest.py pins the pytest process to."""
         from core_conformance import MEAN_ABS_DP, TOP1, agreement, read_golden_vectors
 
+        from strands_decider.backends.neuron import default_tp
         from strands_decider.backends.neuron import load_backend as load_neuron
         from strands_decider.modeling import checkpoint_dir
 
@@ -489,6 +492,9 @@ class TestRealCheckpoint:
         with pytest.MonkeyPatch.context() as mp, warnings.catch_warnings():
             warnings.simplefilter("ignore")
             mp.setenv("STRANDS_NEURON_WARM", "none")
+            if not os.environ.get("STRANDS_NEURON_CORES"):
+                tp = int(os.environ.get("STRANDS_NEURON_TP") or 0) or default_tp(path)
+                mp.setenv("STRANDS_NEURON_CORES", f"0-{tp - 1}")
             backend = load_neuron(path)
         try:
             ours, ref = {}, {}
