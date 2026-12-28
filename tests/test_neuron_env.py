@@ -401,16 +401,48 @@ def test_the_per_lnc_threshold_follows_the_base_model(tmp_path, monkeypatch, bas
     )
 
 
-@pytest.mark.parametrize(("lnc", "want"), [("1", 0), ("2", 4352)])
-def test_a_rank_takes_its_lncs_threshold(tmp_path, monkeypatch, lnc, want) -> None:
-    """A rank uses nki_joint_min_by_lnc's entry for its own LNC (read once torch-neuronx has set
-    it) over nki_joint_min; 0 turns NKI joint attention off."""
+@pytest.mark.parametrize(
+    ("on", "lnc", "tiles", "opts", "want"),
+    [
+        # The backend's defaults, by LNC.
+        (True, 1, 1, {}, (True, 2048)),
+        (True, 2, 1, {}, (True, 3072)),
+        # STRANDS_NEURON_NKI_JOINT_MIN (nki_joint_min) over the default.
+        (True, 2, 1, {"nki_joint_min": 128}, (True, 128)),
+        # The tile split's own threshold, only where the rank splits its query tiles.
+        (True, 2, 2, {"nki_joint_min_tile_split": 4352}, (True, 4352)),
+        (True, 2, 1, {"nki_joint_min_tile_split": 4352}, (True, 3072)),
+        # The LNC's own entry wins over both; 0 turns the kernel off, only at that LNC.
+        (True, 1, 1, {"nki_joint_min": 4352, "nki_joint_min_by_lnc": {1: 0}}, (False, 0)),
+        (True, 2, 1, {"nki_joint_min": 4352, "nki_joint_min_by_lnc": {1: 0}}, (True, 4352)),
+        (
+            True,
+            2,
+            2,
+            {"nki_joint_min_tile_split": 4352, "nki_joint_min_by_lnc": {2: 5000}},
+            (True, 5000),
+        ),
+        # A rank that can't run it stays off whatever the thresholds say.
+        (False, 2, 1, {"nki_joint_min": 128}, (False, 128)),
+    ],
+)
+def test_a_rank_takes_its_lncs_threshold(on, lnc, tiles, opts, want) -> None:
+    """nki_joint_choice: the default by LNC, then nki_joint_min, then the tile split's threshold,
+    then the LNC's own entry, where 0 turns NKI joint attention off."""
+    from strands_decider.backends.neuron_model import nki_joint_choice
+
+    assert nki_joint_choice(on, lnc, tiles, opts) == want
+
+
+def test_a_rank_asks_nki_joint_choice(tmp_path, monkeypatch) -> None:
+    """Rank takes its NKI joint setting from nki_joint_choice, with its own LNC and tile split."""
     pytest.importorskip("transformers")
     from decision_support import GEMMA4_VISION, model_checkpoint
 
+    from strands_decider.backends import neuron_model
     from strands_decider.backends.neuron_model import Rank
 
-    monkeypatch.setenv("NEURON_LOGICAL_NC_CONFIG", lnc)
+    monkeypatch.setenv("NEURON_LOGICAL_NC_CONFIG", "1")
     path = model_checkpoint(
         tmp_path / "ckpt",
         GEMMA4_VISION,
@@ -429,9 +461,17 @@ def test_a_rank_takes_its_lncs_threshold(tmp_path, monkeypatch, lnc, want) -> No
     with safe_open(str(path / "model.safetensors"), framework="pt") as f:
         index = {"weight_map": dict.fromkeys(f.keys(), "model.safetensors")}
     (path / "model.safetensors.index.json").write_text(json.dumps(index))
+    seen = []
+
+    def choice(on, lnc, tiles, opts):
+        seen.append((on, lnc, tiles))
+        return False, 1234
+
+    monkeypatch.setattr(neuron_model, "nki_joint_choice", choice)
     opts = {"device": "cpu", "dtype": "float32", "compile": False, "max_positions": 1024}
-    rank = Rank(str(path), 1, 0, {**opts, "nki_joint_min": 4352, "nki_joint_min_by_lnc": {1: 0}})
-    assert rank.nki_joint_min == want and not rank.nki_joint
+    rank = Rank(str(path), 1, 0, {**opts, "nki_joint_min": 4352})
+    assert seen == [(False, 1, 1)]  # a CPU rank: never on
+    assert (rank.nki_joint, rank.nki_joint_min) == (False, 1234)
 
 
 @pytest.mark.parametrize(

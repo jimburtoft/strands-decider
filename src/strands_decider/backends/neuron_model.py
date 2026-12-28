@@ -162,6 +162,24 @@ def host_threads(n: int) -> None:
     torch.set_num_threads(n)
 
 
+def nki_joint_choice(on: bool, lnc: int, tiles: int, opts: dict[str, Any]) -> tuple[bool, int]:
+    """Whether a rank takes NKI joint attention, and from how many tokens: `on` (asked for, and
+    the rank can run it), the rank's LNC and query-tile split (`tiles` > 1: its heads don't divide
+    over the physical cores), and the options' thresholds. The order: nki_joint_min (default 2,048
+    tokens at LNC=1, 3,072 at LNC=2); then a checkpoint's own threshold for the tile split
+    (nki_joint_min_tile_split, neuron.NKI_JOINT_MIN_TILE_SPLIT); then its own threshold at this
+    LNC (nki_joint_min_by_lnc, neuron.NKI_JOINT_MIN_BY_LNC), where 0 turns the kernel off."""
+    threshold = int(opts.get("nki_joint_min", 2048 if lnc == 1 else 3072))
+    if tiles > 1 and "nki_joint_min_tile_split" in opts:
+        threshold = int(opts["nki_joint_min_tile_split"])
+    by_lnc = opts.get("nki_joint_min_by_lnc") or {}
+    if lnc in by_lnc:
+        threshold = int(by_lnc[lnc])
+        if threshold == 0:
+            on = False
+    return on, threshold
+
+
 def _lnc() -> int:
     from .neuron_moe_nki import lnc
 
@@ -969,17 +987,9 @@ class Rank:
             and all(s.head_dim % 128 == 0 and s.head_dim <= 512 for s in self.shapes.values())
         )
         self.nki_tiles = _lnc() if any(s.q_local % _lnc() for s in self.shapes.values()) else 1
-        self.nki_joint_min = int(opts.get("nki_joint_min", 2048 if _lnc() == 1 else 3072))
-        # A checkpoint's own threshold for the tile split (neuron.NKI_JOINT_MIN_TILE_SPLIT), where
-        # it measured differently from the layouts whose heads divide.
-        if self.nki_tiles > 1 and "nki_joint_min_tile_split" in opts:
-            self.nki_joint_min = int(opts["nki_joint_min_tile_split"])
-        # A checkpoint's own threshold at this LNC (neuron.NKI_JOINT_MIN_BY_LNC); 0: kernel off.
-        by_lnc = opts.get("nki_joint_min_by_lnc") or {}
-        if _lnc() in by_lnc:
-            self.nki_joint_min = int(by_lnc[_lnc()])
-            if self.nki_joint_min == 0:
-                self.nki_joint = False
+        self.nki_joint, self.nki_joint_min = nki_joint_choice(
+            self.nki_joint, _lnc(), self.nki_tiles, opts
+        )
         self.nki_passes = 0  # passes that took the NKI joint path (stats(), for the tests)
         if self.nki_joint:
             from .neuron_attn_nki import _kernel
