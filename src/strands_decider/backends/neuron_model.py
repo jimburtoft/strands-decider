@@ -974,6 +974,12 @@ class Rank:
         # it measured differently from the layouts whose heads divide.
         if self.nki_tiles > 1 and "nki_joint_min_tile_split" in opts:
             self.nki_joint_min = int(opts["nki_joint_min_tile_split"])
+        # A checkpoint's own threshold at this LNC (neuron.NKI_JOINT_MIN_BY_LNC); 0: kernel off.
+        by_lnc = opts.get("nki_joint_min_by_lnc") or {}
+        if _lnc() in by_lnc:
+            self.nki_joint_min = int(by_lnc[_lnc()])
+            if self.nki_joint_min == 0:
+                self.nki_joint = False
         self.nki_passes = 0  # passes that took the NKI joint path (stats(), for the tests)
         if self.nki_joint:
             from .neuron_attn_nki import _kernel

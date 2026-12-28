@@ -86,6 +86,17 @@ MEASURED: dict[str, tuple[str, ...]] = {
 # (docs/inference.md).
 NKI_JOINT_MIN: dict[str, int] = {_E2B: 4352, _E4B: 4352, _12B: 4352}
 
+# Where a checkpoint measured differently at LNC=1, its threshold there, by base model; it wins over
+# NKI_JOINT_MIN at that LNC, and 0 turns the kernel off by default. E2B on one trn2 device at LNC=1
+# (TP8, fine buckets, packing and vision on, same session), kernel from 2,048 tokens / off:
+# Typed Decisions at 8 clients 77.7 / 88.7 req/s, JevBench 30 questions 13.8 / 14.3, one question
+# at 8 clients 97.2 / 98.0. The kernel didn't win there from the backend's own LNC=1 threshold,
+# and 4,352 wasn't measured at that layout, so it is off. E4B at LNC=1 has no on/off comparison
+# and the 12B at LNC=1 measured 4,352 at least as fast as off, so both keep NKI_JOINT_MIN. The
+# rank resolves the LNC (after torch-neuronx has set it). STRANDS_NEURON_NKI_JOINT_MIN, or
+# STRANDS_NEURON_NKI_JOINT set either way, wins.
+NKI_JOINT_MIN_BY_LNC: dict[int, dict[str, int]] = {1: {_E2B: 0}}
+
 # The same threshold, but only where a rank's query heads don't split over the physical cores and
 # the kernel splits its query tiles instead (one head per rank at LNC=2: the 26B-A4B at 16, 32 and
 # 64 cores, the 31B at 32); elsewhere the backend's own default stays. At those layouts, from 3,072
@@ -1203,6 +1214,9 @@ def load_backend(
         base = base_model(path)
         if base in NKI_JOINT_MIN:
             opts["nki_joint_min"] = NKI_JOINT_MIN[base]
+        by_lnc = {n: t[base] for n, t in NKI_JOINT_MIN_BY_LNC.items() if base in t}
+        if by_lnc and "nki_joint" not in opts:  # STRANDS_NEURON_NKI_JOINT set: it decides
+            opts["nki_joint_min_by_lnc"] = by_lnc
         if base in NKI_JOINT_MIN_TILE_SPLIT:
             opts["nki_joint_min_tile_split"] = NKI_JOINT_MIN_TILE_SPLIT[base]
     if v := os.environ.get("STRANDS_NEURON_LAYERS_PER_GRAPH"):

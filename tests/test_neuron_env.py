@@ -370,6 +370,71 @@ def test_a_rank_takes_the_tile_split_threshold_only_with_one_head(
 
 
 @pytest.mark.parametrize(
+    ("base", "env", "want"),
+    [
+        ("google/gemma-4-E2B-it", None, {1: 0}),  # NKI_JOINT_MIN_BY_LNC: off at LNC=1
+        ("google/gemma-4-E4B-it", None, None),
+        ("google/gemma-4-26B-A4B-it", None, None),
+        ("google/gemma-4-E2B-it", "min=2048", None),  # the variables win at every LNC
+        ("google/gemma-4-E2B-it", "joint=1", None),
+    ],
+)
+def test_the_per_lnc_threshold_follows_the_base_model(tmp_path, monkeypatch, base, env, want):
+    """E2B (and its fine-tunes) take neuron.NKI_JOINT_MIN_BY_LNC's LNC=1 entry beside its
+    4,352; STRANDS_NEURON_NKI_JOINT_MIN, or STRANDS_NEURON_NKI_JOINT, replaces it."""
+    import json
+
+    from core_support import decision_config_fixture
+
+    config = decision_config_fixture()
+    config["provenance"] = {**config["provenance"], "base_model": base}
+    (tmp_path / "decision_config.json").write_text(json.dumps(config))
+    monkeypatch.setattr(neuron, "NeuronBackend", _Stub)
+    monkeypatch.setenv("STRANDS_NEURON_TP", "2")
+    monkeypatch.delenv("STRANDS_NEURON_NKI_JOINT_MIN", raising=False)
+    monkeypatch.delenv("STRANDS_NEURON_NKI_JOINT", raising=False)
+    if env is not None:
+        name, value = env.split("=")
+        monkeypatch.setenv(f"STRANDS_NEURON_NKI_JOINT{'_MIN' if name == 'min' else ''}", value)
+    assert (
+        neuron.load_backend(str(tmp_path), compile=False).opts.get("nki_joint_min_by_lnc") == want
+    )
+
+
+@pytest.mark.parametrize(("lnc", "want"), [("1", 0), ("2", 4352)])
+def test_a_rank_takes_its_lncs_threshold(tmp_path, monkeypatch, lnc, want) -> None:
+    """A rank uses nki_joint_min_by_lnc's entry for its own LNC (read once torch-neuronx has set
+    it) over nki_joint_min; 0 turns NKI joint attention off."""
+    pytest.importorskip("transformers")
+    from decision_support import GEMMA4_VISION, model_checkpoint
+
+    from strands_decider.backends.neuron_model import Rank
+
+    monkeypatch.setenv("NEURON_LOGICAL_NC_CONFIG", lnc)
+    path = model_checkpoint(
+        tmp_path / "ckpt",
+        GEMMA4_VISION,
+        text={
+            "vocab_size": 262144,
+            "num_hidden_layers": 2,
+            "layer_types": ["sliding_attention", "full_attention"],
+            "head_dim": 128,
+            "global_head_dim": 128,
+        },
+    )
+    import json
+
+    from safetensors import safe_open
+
+    with safe_open(str(path / "model.safetensors"), framework="pt") as f:
+        index = {"weight_map": dict.fromkeys(f.keys(), "model.safetensors")}
+    (path / "model.safetensors.index.json").write_text(json.dumps(index))
+    opts = {"device": "cpu", "dtype": "float32", "compile": False, "max_positions": 1024}
+    rank = Rank(str(path), 1, 0, {**opts, "nki_joint_min": 4352, "nki_joint_min_by_lnc": {1: 0}})
+    assert rank.nki_joint_min == want and not rank.nki_joint
+
+
+@pytest.mark.parametrize(
     ("base", "on"),
     [
         ("google/gemma-4-26B-A4B-it", True),
