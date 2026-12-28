@@ -577,7 +577,7 @@ def test_patches_from_a_caller_equal_the_processors(tmp_path) -> None:
     padded and positioned on the host, equal what Gemma 4's image processor gives _image_inputs."""
     import transformers
 
-    from strands_decider.backends.neuron import NeuronBackend
+    from strands_decider.backends.neuron import NeuronBackend, _PatchTower
 
     path = model_checkpoint(tmp_path / "ckpt", GEMMA4_VISION)
     rendered = render(
@@ -594,13 +594,245 @@ def test_patches_from_a_caller_equal_the_processors(tmp_path) -> None:
     class _Probe(NeuronBackend):
         def __init__(self):
             self.image_processor = proc
+            self.patch_tower = _PatchTower.of(str(path))
 
         def _forward_alone(self, state, questions, images=(), deadline=None, pixels=None):
             seen.update(pixels=pixels, images=images)
             return np.zeros((1, 1))
 
     im = rendered.images[0]
-    _Probe().forward_patches([1], [[2]], [(im.start, rows, cols, want["pixels"][0][:n])])
+    state = list(rendered.state_ids)
+    _Probe().forward_patches(state, [[2]], [(im.start, rows, cols, want["pixels"][0][:n])])
     np.testing.assert_array_equal(seen["pixels"]["positions"][0], pos)
     np.testing.assert_array_equal(seen["pixels"]["pixels"][0], want["pixels"][0])
     assert (seen["images"][0].start, seen["images"][0].tokens) == (im.start, im.tokens)
+
+
+def _patchify(img: np.ndarray, p: int = 16) -> np.ndarray:
+    """The documented forward_patches layout, in NumPy alone: [H, W, 3] uint8 -> [rows * cols,
+    p * p * 3] float32 in [0, 1], patches row by row, each patch's pixels row by row and their
+    channels last (HWC)."""
+    h, w, _ = img.shape
+    rows, cols = h // p, w // p
+    x = img.astype(np.float32) / 255.0
+    return x.reshape(rows, p, cols, p, 3).transpose(0, 2, 1, 3, 4).reshape(rows * cols, p * p * 3)
+
+
+def _resized(rendered_image) -> np.ndarray:
+    from strands_decider.backends.images import image_pixels
+
+    return np.asarray(image_pixels(rendered_image).convert("RGB"))
+
+
+def test_numpy_patches_in_the_documented_layout_equal_the_processors(tmp_path) -> None:
+    """Patches built in NumPy from the resized image, in forward_patches' documented layout (row
+    by row, HWC, rescaled to [0, 1]), give exactly the tower inputs Gemma 4's image processor
+    gives for the same image: the docstring's layout is the processor's."""
+    import transformers
+
+    from strands_decider.backends.neuron import NeuronBackend, _PatchTower
+
+    path = model_checkpoint(tmp_path / "ckpt", GEMMA4_VISION)
+    rendered = render(
+        Request.model_validate(request([image_b64(96, 48, seed=3)])), load_tokenizer(path)
+    )
+    proc = transformers.Gemma4ImageProcessorPil.from_pretrained(str(path))
+    shim = type("S", (), {"image_processor": proc})()
+    want = NeuronBackend._image_inputs(shim, rendered.images)  # type: ignore[arg-type]
+    img = _resized(rendered.images[0])
+    patches = _patchify(img)
+    rows, cols = img.shape[0] // 16, img.shape[1] // 16
+    seen: dict = {}
+
+    class _Probe(NeuronBackend):
+        def __init__(self):
+            self.image_processor = proc
+            self.patch_tower = _PatchTower.of(str(path))
+
+        def _forward_alone(self, state, questions, images=(), deadline=None, pixels=None):
+            seen.update(pixels=pixels)
+            return np.zeros((1, 1))
+
+    im = rendered.images[0]
+    state = list(rendered.state_ids)
+    _Probe().forward_patches(state, [[2]], [(im.start, rows, cols, patches)])
+    np.testing.assert_array_equal(seen["pixels"]["positions"][0], want["positions"][0])
+    np.testing.assert_allclose(seen["pixels"]["pixels"][0], want["pixels"][0], rtol=0, atol=1e-6)
+
+
+def _patch_probe(tmp_path):
+    """A NeuronBackend whose device is a stub that records whether a call got that far, with the
+    tiny tower's geometry, and a state with two images' placeholders."""
+    import transformers
+
+    from strands_decider.backends.neuron import NeuronBackend, _PatchTower
+
+    path = model_checkpoint(tmp_path / "ckpt", GEMMA4_VISION)
+    rendered = render(
+        Request.model_validate(request([image_b64(64, 48, seed=1), image_b64(48, 96, seed=2)])),
+        load_tokenizer(path),
+    )
+    proc = transformers.Gemma4ImageProcessorPil.from_pretrained(str(path))
+    reached: list = []
+
+    class _Probe(NeuronBackend):
+        def __init__(self):
+            self.image_processor = proc
+            self.patch_tower = _PatchTower.of(str(path))
+
+        def _forward_alone(self, state, questions, images=(), deadline=None, pixels=None):
+            reached.append(images)
+            return np.zeros((1, 1))
+
+    good = []
+    for im in rendered.images:
+        img = _resized(im)
+        good.append((im.start, img.shape[0] // 16, img.shape[1] // 16, _patchify(img)))
+    return _Probe(), list(rendered.state_ids), good, reached
+
+
+def _bad(good, state):
+    """(case, images, state, message) the host must refuse; good[0] is image 0's 4-tuple."""
+    s0, r0, c0, p0 = good[0]
+    s1, r1, c1, p1 = good[1]
+    text = next(i for i, t in enumerate(state) if t not in (258880,) and i + 1 < s0)
+    nan = p0.copy()
+    nan[0, 0] = np.nan
+    return [
+        ("rows 0", [(s0, 0, c0, p0[:0])], state, "positive multiples"),
+        ("cols -3", [(s0, r0, -3, p0)], state, "positive multiples"),
+        (
+            "rows not a multiple of k",
+            [(s0, r0 - 1, c0, p0[: (r0 - 1) * c0])],
+            state,
+            "multiples of 3",
+        ),
+        ("start -4", [(-4, r0, c0, p0)], state, "outside the state"),
+        ("past the state", [(len(state) - 2, r0, c0, p0)], state, "outside the state"),
+        ("on text", [(text, r0, c0, p0)], state, "image placeholder tokens"),
+        (
+            "into image 1",
+            [(s0, r0, c0, p0), (s0 + 1, r0, c0, p0)],
+            state,
+            "image placeholder|overlap",
+        ),
+        ("same start twice", [(s0, r0, c0, p0), (s0, r0, c0, p0)], state, "overlap"),
+        (
+            "too many patches",
+            [(s0, 300, 30, np.zeros((9000, 768), np.float32))],
+            state,
+            "more than",
+        ),
+        ("100 wide", [(s0, r0, c0, p0[:, :100])], state, r"must be \[\d+, 768\]"),
+        ("fewer rows", [(s0, r0, c0, p0[:-1])], state, r"must be \[\d+, 768\]"),
+        ("NaN", [(s0, r0, c0, nan)], state, "finite"),
+        ("0 to 255", [(s0, r0, c0, p0 * 255)], state, r"in \[0, 1\]"),
+        ("negative", [(s0, r0, c0, p0 - 0.5)], state, r"in \[0, 1\]"),
+        ("uint8", [(s0, r0, c0, (p0 * 255).astype(np.uint8))], state, "floats"),
+        ("float start", [(float(s0), r0, c0, p0)], state, "integer start"),
+        ("three fields", [(s0, r0, c0)], state, "expected"),
+        (
+            "text where image 1 was",
+            [(s0, r0, c0, p0), (s1, r1, c1, p1)],
+            [t if not s1 <= i < s1 + 3 else 10 for i, t in enumerate(state)],
+            "image placeholder",
+        ),
+    ]
+
+
+@pytest.mark.parametrize("case", range(18))
+def test_forward_patches_refuses_what_doesnt_fit_the_state_or_the_tower(tmp_path, case) -> None:
+    """Each mismatch between a caller's images and the state or the tower raises ValueError on the
+    host, before the call waits for the device; the documented call goes through."""
+    b, state, good, reached = _patch_probe(tmp_path)
+    cases = _bad(good, state)
+    assert len(cases) == 18
+    name, images, st, message = cases[case]
+    with pytest.raises(ValueError, match=message):
+        b.forward_patches(st, [[2]], images)
+    assert not reached, name
+    b.forward_patches(state, [[2]], good)
+    assert [(im.start, im.tokens) for im in reached[0]] == [(s, r * c // 9) for s, r, c, _ in good]
+
+
+def test_forward_patches_refuses_the_12b(tmp_path) -> None:
+    """The 12B's embedder takes no patches: the flag read at load from its vision config
+    (_PatchTower.takes_patches), not the processor's class name, refuses the call."""
+    from strands_decider.backends.neuron import NeuronBackend, _PatchTower
+
+    path = model_checkpoint(tmp_path / "ckpt", UNIFIED)
+    tower = _PatchTower.of(str(path))
+    assert not tower.takes_patches
+
+    class _Probe(NeuronBackend):
+        def __init__(self):
+            self.image_processor = object()
+            self.patch_tower = tower
+
+    with pytest.raises(ValueError, match="Gemma 4's vision tower's patches only"):
+        _Probe().forward_patches([1], [[2]], [(0, 3, 3, np.zeros((9, 768), np.float32))])
+
+
+def test_forward_patches_reads_the_tower_geometry_from_the_vision_config(tmp_path) -> None:
+    """k, the patch side and the most soft tokens come from the checkpoint's vision config: a
+    tower with a 2 x 2 pooling kernel and 70 soft tokens takes 280 patches of 2 x 2 per soft
+    token, and refuses 3 x 3 grids."""
+    import json
+
+    from strands_decider.backends.neuron import _PatchTower
+
+    path = model_checkpoint(tmp_path / "ckpt", GEMMA4_VISION)
+    cfg = json.loads((path / "config.json").read_text())
+    cfg["vision_config"] |= {"pooling_kernel_size": 2, "default_output_length": 70}
+    (path / "config.json").write_text(json.dumps(cfg))
+    t = _PatchTower.of(str(path))
+    assert (t.p, t.k, t.max_soft, t.max_patches, t.takes_patches) == (16, 2, 70, 280, True)
+
+
+def test_forward_patches_matches_forward_over_several_passes(tmp_path, monkeypatch) -> None:
+    """On one CPU rank (neuron_model.Rank) behind the backend: forward_patches with NumPy-built
+    patches gives the rows forward gives for the same images, in one pass and when each question
+    takes its own pass (the first carrying the pixels, the rest reusing the rank's soft tokens),
+    and the rank holds no soft tokens after either."""
+    from strands_decider.backends import neuron
+    from strands_decider.backends.neuron_model import Rank
+
+    _stub_ranks(monkeypatch)
+    path = _vision_ckpt(tmp_path)
+    b = neuron.NeuronBackend(
+        str(path), tp=1, compile=False, opts={"vision": True, "applies_readout": False}
+    )
+    opts = {"device": "cpu", "dtype": "float32", "compile": False, "max_positions": 8192}
+    rank = Rank(str(path), 1, 0, {**opts, "vision": True})
+    sent: list = []
+
+    def run(batch):
+        sent.append(batch.get("images"))
+        b._req += 1
+        with torch.no_grad():
+            return rank.forward(batch)
+
+    b._run = run
+    try:
+        rendered = render(
+            Request.model_validate(request([image_b64(64, 48, seed=1), image_b64(48, 96, seed=2)])),
+            load_tokenizer(path),
+        )
+        state = list(rendered.state_ids)
+        questions = [list(q.question_ids) for q in rendered.questions.values()]
+        patched = []
+        for im in rendered.images:
+            img = _resized(im)
+            patched.append((im.start, img.shape[0] // 16, img.shape[1] // 16, _patchify(img)))
+        for buckets in ((128,), (1,)):  # one pass; one question per pass
+            b.row_buckets = buckets
+            sent.clear()
+            want = b.forward(state, questions, rendered.images)
+            n = len(sent)
+            got = b.forward_patches(state, questions, patched)
+            assert len(sent) == 2 * n and n == (1 if buckets == (128,) else len(questions))
+            assert sent[n]["pixels"] is not None and all(s["pixels"] is None for s in sent[n + 1 :])
+            np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5)
+            assert rank._soft is None and rank._soft_key is None
+    finally:
+        b.close()

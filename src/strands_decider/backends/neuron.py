@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import operator
 import os
 import shutil
 import tempfile
@@ -490,6 +491,34 @@ class _Placed:
         return self.start + self.tokens
 
 
+class _PatchTower:
+    """What forward_patches checks a caller's patches against, read once at load: the patch side
+    `p`, the pooling kernel `k` (k x k patches per soft token), the most soft tokens per image,
+    and whether the tower takes patches at all (the 12B's encoder-free embedder doesn't)."""
+
+    def __init__(self, p: int, k: int, max_soft: int, takes_patches: bool):
+        self.p, self.k, self.max_soft, self.takes_patches = p, k, max_soft, takes_patches
+
+    @property
+    def max_patches(self) -> int:
+        return self.max_soft * self.k * self.k
+
+    @classmethod
+    def of(cls, path: str) -> _PatchTower:
+        import transformers
+
+        from .neuron_vision import is_unified
+
+        vc = transformers.AutoConfig.from_pretrained(path).vision_config
+        soft = getattr(vc, "default_output_length", None) or getattr(vc, "num_soft_tokens", None)
+        return cls(
+            p=int(vc.patch_size),
+            k=int(vc.pooling_kernel_size),
+            max_soft=int(soft or 280),
+            takes_patches=not is_unified(vc),
+        )
+
+
 class NeuronBackend:
     """A `strands_decider.decision.DecisionBackend` on Trainium2: Gemma 4's text decoder split
     over `tp` NeuronCores. `forward` may be called from several threads; calls take turns."""
@@ -603,6 +632,11 @@ class NeuronBackend:
                     stacklevel=2,
                 )
         self.opts["vision"] = self.image_processor is not None
+        # forward_patches' tower geometry, from the checkpoint's vision config, and whether its
+        # tower takes patches (Gemma 4's; not the 12B's encoder-free embedder).
+        self.patch_tower: _PatchTower | None = None
+        if self.image_processor is not None:
+            self.patch_tower = _PatchTower.of(path)
         ctx = mp.get_context("spawn")
         # One pipe per rank: a message is pickled once and written to every rank's pipe.
         ends = [ctx.Pipe(duplex=True) for _ in range(tp)]
@@ -1060,29 +1094,83 @@ class NeuronBackend:
     ) -> np.ndarray:
         """`forward` for a caller that has already decoded, resized and patchified its images (as
         Infinity's Gemma 4 processor does): each image as (start, patch rows, patch columns,
-        patches [rows * cols, 16 * 16 * 3] float32 in [0, 1], HWC per patch, row-major), its
-        placeholders at state[start : start + rows * cols / 9]. Gemma 4's tower only (not the
-        12B's embedder)."""
-        if not self.takes_images:
+        patches [rows * cols, p * p * 3] float32 in [0, 1], HWC per patch, row-major; p is the
+        vision config's patch_size, 16), its placeholders at state[start : start + rows * cols /
+        k^2] (k: pooling_kernel_size, 3). Gemma 4's tower only (not the 12B's embedder).
+
+        Everything is checked on the host, before the call waits for the device, and a mismatch
+        raises ValueError: rows and cols above 0 and multiples of k, at most the tower's patches
+        (default_output_length x k^2), the patches' shape, finite values in [0, 1], and each
+        image's placeholders inside the state, not overlapping another image's, and all of them
+        image placeholder tokens."""
+        if not images:
+            return self.forward(state, questions, deadline=deadline)
+        tower = getattr(self, "patch_tower", None)
+        if not self.takes_images or tower is None:
             raise ValueError(NO_VISION)
-        if type(self.image_processor).__name__.startswith("Gemma4Unified"):
-            raise ValueError("forward_patches takes Gemma 4's vision tower's patches only")
-        k = 3  # Gemma 4's pooling kernel
-        max_patches = 280 * k * k
-        px, pos, placed = [], [], []
-        for start, rows, cols, patches in images:
+        if not tower.takes_patches:
+            raise ValueError(
+                "forward_patches takes Gemma 4's vision tower's patches only; this checkpoint's "
+                "images go through its encoder-free embedder (use forward)"
+            )
+        from ..core import CONTROL_TOKEN_IDS
+        from ..core.images import IMAGE_SOFT
+
+        k, width, placeholder = tower.k, tower.p * tower.p * 3, CONTROL_TOKEN_IDS[IMAGE_SOFT]
+        ids = np.asarray(state)
+        px: list[np.ndarray] = []
+        pos: list[np.ndarray] = []
+        placed: list[_Placed] = []
+        for i, image in enumerate(images):
+            try:
+                start, rows, cols, patches = image
+                start, rows, cols = (operator.index(v) for v in (start, rows, cols))
+            except (TypeError, ValueError):
+                raise ValueError(
+                    f"image {i}: expected (start, rows, cols, patches) with integer start, rows "
+                    "and cols"
+                ) from None
+            what = f"image {i} ({rows} x {cols} patches at token {start})"
             n = rows * cols
-            if patches.shape[0] != n or n > max_patches or rows % k or cols % k:
-                raise ValueError(f"an image of {rows} x {cols} patches doesn't fit the tower")
+            if rows <= 0 or cols <= 0 or rows % k or cols % k:
+                raise ValueError(f"{what}: rows and cols must be positive multiples of {k}")
+            if n > tower.max_patches:
+                raise ValueError(f"{what}: more than the tower's {tower.max_patches} patches")
+            patches = np.asarray(patches)
+            if patches.shape != (n, width):
+                raise ValueError(
+                    f"{what}: patches must be [{n}, {width}] (rows * cols, {tower.p} x "
+                    f"{tower.p} x 3), got {list(patches.shape)}"
+                )
+            if not np.issubdtype(patches.dtype, np.floating):
+                raise ValueError(f"{what}: patches must be floats in [0, 1], got {patches.dtype}")
+            if not np.isfinite(patches).all():
+                raise ValueError(f"{what}: patches must be finite")
+            if patches.min() < 0 or patches.max() > 1:
+                raise ValueError(
+                    f"{what}: patches must be in [0, 1] (rescaled by 1/255), got "
+                    f"{float(patches.min())} to {float(patches.max())}"
+                )
+            im = _Placed(start, n // (k * k))
+            if im.start < 0 or im.end > len(ids):
+                raise ValueError(f"{what}: its {im.tokens} placeholders run outside the state")
+            if not (ids[im.start : im.end] == placeholder).all():
+                raise ValueError(
+                    f"{what}: state[{im.start}:{im.end}] must be {im.tokens} image placeholder "
+                    f"tokens ({IMAGE_SOFT}, id {placeholder})"
+                )
+            for j, other in enumerate(placed):
+                if im.start < other.end and other.start < im.end:
+                    raise ValueError(f"{what}: its placeholders overlap image {j}'s")
             # The processor's convert_image_to_patches lays each patch out (p, p, C): HWC.
             gx, gy = np.meshgrid(np.arange(cols), np.arange(rows), indexing="xy")
-            p_ = np.full((max_patches, 2), -1, dtype=np.int64)
+            p_ = np.full((tower.max_patches, 2), -1, dtype=np.int64)
             p_[:n] = np.stack([gx, gy], axis=-1).reshape(n, 2)
-            x = np.zeros((max_patches, patches.shape[1]), dtype=np.float32)
+            x = np.zeros((tower.max_patches, width), dtype=np.float32)
             x[:n] = patches
             px.append(x)
             pos.append(p_)
-            placed.append(_Placed(start, n // (k * k)))
+            placed.append(im)
         return self._forward_alone(
             state, questions, placed, deadline=deadline, pixels={"pixels": px, "positions": pos}
         )
