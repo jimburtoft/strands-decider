@@ -965,7 +965,10 @@ class Rank:
         """One packed pass; returns the final-norm rows (rank 0) and timings. The rank keeps an
         image request's soft tokens only after a pass of it that is not its last
         (images["last"] false); after any other pass, or one that fails, it holds none, so no
-        request's image embeddings stay on the device past the request."""
+        request's image embeddings stay on the device past the request. If the host stops a
+        request between its passes (a timeout, a failed send, another rank's error), the rank
+        keeps that request's soft tokens until its next pass, which drops them: no later request
+        can reuse them, since each request's key is new."""
         imgs: Any = batch.get("images")
         try:
             out = self._forward(batch)
