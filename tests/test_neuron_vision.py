@@ -737,16 +737,26 @@ def _bad(good, state):
             [t if not s1 <= i < s1 + 3 else 10 for i, t in enumerate(state)],
             "image placeholder",
         ),
+        # Placeholders that no image covers: the state's count must equal the images' soft tokens.
+        ("only image 0", [(s0, r0, c0, p0)], state, "cover"),
+        ("only image 1", [(s1, r1, c1, p1)], state, "cover"),
+        ("no images", [], state, "no images cover"),
+        (
+            "image 0 smaller than its placeholders",
+            [(s0, r0 - 3, c0, p0[: (r0 - 3) * c0]), (s1, r1, c1, p1)],
+            state,
+            "cover",
+        ),
     ]
 
 
-@pytest.mark.parametrize("case", range(18))
+@pytest.mark.parametrize("case", range(22))
 def test_forward_patches_refuses_what_doesnt_fit_the_state_or_the_tower(tmp_path, case) -> None:
     """Each mismatch between a caller's images and the state or the tower raises ValueError on the
     host, before the call waits for the device; the documented call goes through."""
     b, state, good, reached = _patch_probe(tmp_path)
     cases = _bad(good, state)
-    assert len(cases) == 18
+    assert len(cases) == 22
     name, images, st, message = cases[case]
     with pytest.raises(ValueError, match=message):
         b.forward_patches(st, [[2]], images)

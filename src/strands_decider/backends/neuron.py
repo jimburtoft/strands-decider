@@ -1102,8 +1102,20 @@ class NeuronBackend:
         raises ValueError: rows and cols above 0 and multiples of k, at most the tower's patches
         (default_output_length x k^2), the patches' shape, finite values in [0, 1], and each
         image's placeholders inside the state, not overlapping another image's, and all of them
-        image placeholder tokens."""
+        image placeholder tokens; and the state's image placeholder tokens all covered by the
+        images (their soft tokens in total equal the state's placeholders, also with no images)."""
+        from ..core import CONTROL_TOKEN_IDS
+        from ..core.images import IMAGE_SOFT
+
+        placeholder = CONTROL_TOKEN_IDS[IMAGE_SOFT]
+        ids = np.asarray(state)
+        in_state = int((ids == placeholder).sum())
         if not images:
+            if in_state:
+                raise ValueError(
+                    f"the state has {in_state} image placeholder tokens ({IMAGE_SOFT}) and no "
+                    "images cover them"
+                )
             return self.forward(state, questions, deadline=deadline)
         tower = getattr(self, "patch_tower", None)
         if not self.takes_images or tower is None:
@@ -1113,11 +1125,7 @@ class NeuronBackend:
                 "forward_patches takes Gemma 4's vision tower's patches only; this checkpoint's "
                 "images go through its encoder-free embedder (use forward)"
             )
-        from ..core import CONTROL_TOKEN_IDS
-        from ..core.images import IMAGE_SOFT
-
-        k, width, placeholder = tower.k, tower.p * tower.p * 3, CONTROL_TOKEN_IDS[IMAGE_SOFT]
-        ids = np.asarray(state)
+        k, width = tower.k, tower.p * tower.p * 3
         px: list[np.ndarray] = []
         pos: list[np.ndarray] = []
         placed: list[_Placed] = []
@@ -1171,6 +1179,12 @@ class NeuronBackend:
             px.append(x)
             pos.append(p_)
             placed.append(im)
+        covered = sum(im.tokens for im in placed)
+        if covered != in_state:
+            raise ValueError(
+                f"the images cover {covered} of the state's {in_state} image placeholder tokens "
+                f"({IMAGE_SOFT}): each run of placeholders needs its image, of its size"
+            )
         return self._forward_alone(
             state, questions, placed, deadline=deadline, pixels={"pixels": px, "positions": pos}
         )
