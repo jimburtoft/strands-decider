@@ -71,7 +71,6 @@ MEASURED: dict[str, tuple[str, ...]] = {
     "nki_joint": ("google/gemma-4-26B-A4B-it", "google/gemma-4-31B-it"),
     "packing": ("google/gemma-4-26B-A4B-it", "google/gemma-4-31B-it"),
 }
-CLOSED = "the Neuron backend is closed"
 
 
 # The smallest pass, in tokens, that takes NKI joint attention by default
@@ -749,13 +748,13 @@ class NeuronBackend:
         """The device lock, waited for until `deadline` (time.monotonic(); None: no bound). Raises
         EngineBusy past it, and RuntimeError once the backend is closed."""
         if getattr(self, "_closed", False):
-            raise RuntimeError(CLOSED)
+            raise self._closed_error()
         left = None if deadline is None else deadline - time.monotonic()
         if not self._lock.acquire(timeout=-1 if left is None else max(0.0, left)):
             raise EngineBusy("the engine is busy: the device did not come free in --queue-timeout")
         if getattr(self, "_closed", False):
             self._lock.release()
-            raise RuntimeError(CLOSED)
+            raise self._closed_error()
         return _Held(self._lock)
 
     def _run_packed(
@@ -786,7 +785,7 @@ class NeuronBackend:
         w = _Waiting(state, questions, deadline)
         with self._queued:
             if getattr(self, "_closed", False):
-                raise RuntimeError(CLOSED)
+                raise self._closed_error()
             if self._packer is None:
                 self._packer = threading.Thread(
                     target=self._pack_loop, name="strands-neuron-packer", daemon=True
@@ -1027,7 +1026,7 @@ class NeuronBackend:
                 # pass's own result, if it comes, is dropped); the packer thread exits.
                 for w in [*self._queue, *self._inflight]:
                     if not w.done.is_set():
-                        w.fail(RuntimeError(CLOSED))
+                        w.fail(self._closed_error())
                 self._queue = []
                 self._queued.notify_all()
         if hasattr(self, "_conns"):
