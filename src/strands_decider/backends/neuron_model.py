@@ -1547,8 +1547,11 @@ _M_TRIM_THRESHOLD, _M_MMAP_THRESHOLD = -1, -3
 
 
 def _host_malloc(mmap_threshold: int) -> None:
-    """Fixes glibc's mmap threshold (and its trim threshold) at `mmap_threshold` bytes before the
-    Neuron runtime loads; 0 leaves glibc's defaults. At each graph's first run the runtime builds
+    """Fixes glibc's mmap threshold (and its trim threshold) at `mmap_threshold` bytes (0 leaves
+    glibc's defaults), first thing in worker_main: before the rank imports torch-neuronx and the
+    Neuron runtime loads anything. (A spawned rank has already re-imported the parent's main
+    module, which may have imported torch; the setting still covers every allocation after it,
+    which includes all of the runtime's.) At each graph's first run the runtime builds
     that graph's DMA descriptor rings and collective contexts: many large allocations, kept for
     the process's life or freed after the load. glibc's threshold starts at 128 KiB but rises with
     each large block freed (up to 32 MiB); past that, these come from the heap, where their pages
@@ -1558,14 +1561,16 @@ def _host_malloc(mmap_threshold: int) -> None:
     Decisions, requests per second unchanged (jemalloc measured the same)."""
     if mmap_threshold <= 0:
         return
-    try:
-        import ctypes
+    import ctypes
 
-        libc = ctypes.CDLL("libc.so.6")
-        libc.mallopt(_M_MMAP_THRESHOLD, int(mmap_threshold))
-        libc.mallopt(_M_TRIM_THRESHOLD, int(mmap_threshold))
+    try:
+        mallopt = ctypes.CDLL("libc.so.6").mallopt
     except (OSError, AttributeError):  # not glibc
-        pass
+        return
+    # The host checked the range (neuron.mmap_threshold); glibc returns 1 when it takes a value.
+    for param in (_M_MMAP_THRESHOLD, _M_TRIM_THRESHOLD):
+        if mallopt(param, ctypes.c_int(mmap_threshold)) != 1:
+            raise ValueError(f"glibc refused an mmap threshold of {mmap_threshold} bytes")
 
 
 def worker_main(
@@ -1586,8 +1591,8 @@ def worker_main(
     )
     for k, v in (opts.get("env") or {}).items():
         os.environ[k] = str(v)
-    _host_malloc(int(opts.get("mmap_threshold", 0)))
     try:
+        _host_malloc(int(opts.get("mmap_threshold", 0)))  # a refused value: a start error
         import torch
 
         # 16+ ranks share the host: a few threads each, not one per core each.

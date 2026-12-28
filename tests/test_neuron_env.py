@@ -612,8 +612,20 @@ def test_pack_max_tokens_must_fit_the_largest_joint_bucket(tmp_path, monkeypatch
     b.close()
 
 
-@pytest.mark.parametrize(("value", "want"), [(None, 1 << 20), ("0", 0), ("131072", 131072)])
+@pytest.mark.parametrize(
+    ("value", "want"),
+    [
+        (None, None),
+        ("", None),
+        ("0", 0),
+        ("4096", 4096),
+        ("131072", 131072),
+        (str(32 << 20), 32 << 20),
+    ],
+)
 def test_mmap_threshold_reaches_the_workers(monkeypatch, value, want) -> None:
+    """The variable reaches the ranks' options; unset, load_backend leaves the default to
+    NeuronBackend (1 MiB, below)."""
     monkeypatch.setattr(neuron, "NeuronBackend", _Stub)
     monkeypatch.setenv("STRANDS_NEURON_TP", "2")
     monkeypatch.setenv("STRANDS_NEURON_WARM", "none")
@@ -622,7 +634,63 @@ def test_mmap_threshold_reaches_the_workers(monkeypatch, value, want) -> None:
     else:
         monkeypatch.setenv("STRANDS_NEURON_MMAP_THRESHOLD", value)
     backend = neuron.load_backend("unused", compile=False)
-    assert backend.opts["mmap_threshold"] == want
+    assert backend.opts.get("mmap_threshold") == want
+
+
+@pytest.mark.parametrize(
+    "value", ["1", "4095", str((32 << 20) + 1), str(1 << 31), str(1 << 32), "-1", "1M"]
+)
+def test_an_mmap_threshold_glibc_would_refuse_stops_the_load(monkeypatch, value) -> None:
+    """Outside 0 and 4 KiB..32 MiB glibc ignores the value without a message (and ctypes wraps
+    2^32 to 0), so load_backend refuses it with one, before any rank starts."""
+    monkeypatch.setattr(neuron, "NeuronBackend", _Stub)
+    monkeypatch.setenv("STRANDS_NEURON_TP", "2")
+    monkeypatch.setenv("STRANDS_NEURON_MMAP_THRESHOLD", value)
+    with pytest.raises(ValueError, match="STRANDS_NEURON_MMAP_THRESHOLD must be"):
+        neuron.load_backend("unused", compile=False)
+
+
+@pytest.mark.parametrize(("opts", "want"), [({}, 1 << 20), ({"mmap_threshold": 0}, 0)])
+def test_a_backend_built_directly_fixes_the_threshold_too(tmp_path, monkeypatch, opts, want):
+    """NeuronBackend itself defaults the ranks' threshold to 1 MiB, so code that builds it without
+    load_backend (most device tests) gets it too; it checks a value it is given."""
+    import json
+
+    import transformers
+    from core_support import decision_config_fixture
+
+    from strands_decider import core
+
+    text = SimpleNamespace(pad_token_id=0)
+    monkeypatch.setattr(
+        transformers.AutoConfig,
+        "from_pretrained",
+        lambda path: SimpleNamespace(get_text_config=lambda: text),
+    )
+    (tmp_path / "decision_config.json").write_text(json.dumps(decision_config_fixture()))
+    monkeypatch.setattr(core, "load_readout", lambda path: np.ones((255, 2), np.float32))
+    import multiprocessing
+
+    started = []
+
+    class _Stop(Exception):
+        pass
+
+    def process(target, args, daemon):  # the ranks' options, then no rank at all
+        started.append(args[4])
+        raise _Stop
+
+    ctx = multiprocessing.get_context("spawn")
+    monkeypatch.setattr(
+        multiprocessing,
+        "get_context",
+        lambda method: SimpleNamespace(Process=process, Pipe=ctx.Pipe, Queue=ctx.Queue),
+    )
+    with pytest.raises(_Stop):
+        neuron.NeuronBackend(str(tmp_path), tp=1, compile=False, opts=opts)
+    assert started[0]["mmap_threshold"] == want
+    with pytest.raises(ValueError, match="STRANDS_NEURON_MMAP_THRESHOLD must be"):
+        neuron.NeuronBackend(str(tmp_path), tp=1, compile=False, opts={"mmap_threshold": 1 << 31})
 
 
 _MALLOC_PROBE = """
@@ -665,3 +733,24 @@ def test_host_malloc_sends_large_blocks_to_mmap(fixed, mmapped) -> None:
         check=True,
     ).stdout
     assert (int(out) >= 8 << 20) is mmapped
+
+
+def test_host_malloc_raises_when_glibc_refuses_the_value(monkeypatch) -> None:
+    """When mallopt returns 0 (glibc 2.35+ does for a threshold above 32 MiB; older ones take any
+    value), the rank raises, which worker_main reports as a start error with the value, instead
+    of running on glibc's default. mallopt is a stub here, so this process's allocator is left
+    alone."""
+    import ctypes
+
+    from strands_decider.backends import neuron_model
+
+    calls: list[tuple[int, int]] = []
+
+    def mallopt(param, value):
+        calls.append((param, value.value))
+        return 0
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda name: SimpleNamespace(mallopt=mallopt))
+    with pytest.raises(ValueError, match="glibc refused an mmap threshold of 67108864 bytes"):
+        neuron_model._host_malloc(64 << 20)
+    assert calls == [(-3, 64 << 20)]

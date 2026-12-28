@@ -65,6 +65,28 @@ _DEFAULT_TP = 16
 # E4B, 4 cores, LNC=2, packing off, JevBench 1 then 30 questions then Typed Decisions: 17.9 GB of
 # host memory per rank with glibc's default, 8.2 GB with this; requests per second unchanged.
 MMAP_THRESHOLD = 1 << 20
+# The values glibc's mallopt(M_MMAP_THRESHOLD) takes (0 here: leave glibc's default).
+MMAP_THRESHOLD_RANGE = (4 << 10, 32 << 20)
+
+
+def mmap_threshold(value: int | str) -> int:
+    """STRANDS_NEURON_MMAP_THRESHOLD's value, checked: 0, or 4 KiB to 32 MiB in bytes. glibc
+    refuses a larger one without a message, and ctypes would wrap 2^32 to 0."""
+    try:
+        n = int(value)
+    except ValueError:
+        raise ValueError(
+            f"STRANDS_NEURON_MMAP_THRESHOLD must be an integer, got {value!r}"
+        ) from None
+    lo, hi = MMAP_THRESHOLD_RANGE
+    if n != 0 and not lo <= n <= hi:
+        raise ValueError(
+            f"STRANDS_NEURON_MMAP_THRESHOLD must be 0 (glibc's default) or {lo} to {hi} bytes"
+            f" (4 KiB to 32 MiB), got {n}"
+        )
+    return n
+
+
 CC_FLAGS = "--tensorizer-options='--enable-ccop-compute-overlap --cc-pipeline-tiling-factor=2'"
 
 
@@ -497,8 +519,11 @@ class NeuronBackend:
             "max_positions": self.state_buckets[-1] + self.question_buckets[-1],
             # NKI joint attention: on by default for the checkpoints it was measured on.
             "nki_joint": measured_default(path, "nki_joint"),
+            # Each rank's glibc mmap threshold (neuron_model._host_malloc); 0: glibc's default.
+            "mmap_threshold": MMAP_THRESHOLD,
             **(opts or {}),
         }
+        self.opts["mmap_threshold"] = mmap_threshold(self.opts["mmap_threshold"])
         self.joint_max = int((opts or {}).get("joint_max", 4096))
         self.token_buckets = (
             TOKEN_BUCKETS_FINE if (opts or {}).get("fine_buckets") else TOKEN_BUCKETS
@@ -1229,9 +1254,10 @@ def load_backend(
         opts["mlp_kernel"] = True
     if v := os.environ.get("STRANDS_NEURON_MLP_KERNEL_MIN"):
         opts["mlp_kernel_min"] = int(v)
-    # Each rank's glibc mmap threshold (neuron_model._host_malloc): 1 MiB unless set; 0 leaves
-    # glibc's default.
-    opts["mmap_threshold"] = int(os.environ.get("STRANDS_NEURON_MMAP_THRESHOLD", MMAP_THRESHOLD))
+    # Each rank's glibc mmap threshold (neuron_model._host_malloc): 1 MiB unless set (also the
+    # NeuronBackend default); 0 leaves glibc's default.
+    if v := os.environ.get("STRANDS_NEURON_MMAP_THRESHOLD"):
+        opts["mmap_threshold"] = mmap_threshold(v)
     if v := os.environ.get("STRANDS_NEURON_THREADS"):
         opts["threads"] = int(v)
     if v := os.environ.get("STRANDS_NEURON_HOST_BLAS_THREADS"):
