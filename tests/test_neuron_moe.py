@@ -157,6 +157,67 @@ def test_expert_parallel_ranks_sum_to_one_rank(tmp_path) -> None:
             np.testing.assert_allclose(got.numpy(), want.numpy(), rtol=1e-5, atol=1e-5)
 
 
+def test_experts_placed_by_load_give_the_same_layer(tmp_path) -> None:
+    """With an expert load, each layer's experts go to the ranks by it (not in ranges); the two
+    ranks' partial outputs still sum to one rank's, and each rank holds its own experts' weights."""
+    from strands_decider.backends.neuron_model import MOE_NAMES, Rank, _ffn_moe, expert_placement
+
+    _tiny_checkpoint(tmp_path, moe=True)
+    load = [[8, 1, 7, 2, 6, 3, 5, 4]] * 3 + [[1, 1, 1, 1, 1, 1, 9, 9]] * 3
+    place = expert_placement(load, 6, 8, 2)
+    assert place[0] == [[0, 1, 6, 7], [2, 3, 4, 5]]  # loads 8+1+5+4 and 7+2+6+3
+    assert place[3] == [[0, 2, 4, 6], [1, 3, 5, 7]]  # the two hot experts on different ranks
+    opts = {"device": "cpu", "dtype": "float32", "compile": False, "max_positions": 64}
+    one = Rank(str(tmp_path), 1, 0, opts)
+    ranks = [Rank(str(tmp_path), 2, r, {**opts, "expert_load": load}) for r in (0, 1)]
+    assert ranks[1].layers[3]["e_ids"].tolist() == [1, 3, 5, 7]
+    torch.testing.assert_close(ranks[1].layers[3]["e_gu"], one.layers[3]["e_gu"][:, [1, 3, 5, 7]])
+    torch.testing.assert_close(ranks[0].layers[0]["e_down"], one.layers[0]["e_down"][[0, 1, 6, 7]])
+    h = torch.randn(11, 64, generator=torch.Generator().manual_seed(2))
+
+    def ffn(rank, i, reduce):
+        w = rank.layers[i]
+        return _ffn_moe(
+            h,
+            w["w_gu"],
+            w["w_down"],
+            w["ln_pre_ff"],
+            w["ln_post_ff"],
+            tuple(w[k] for k in MOE_NAMES),
+            one.eps,
+            reduce,
+            None,
+            one.top_k,
+        )
+
+    with torch.no_grad():
+        for i in range(len(one.layers)):
+            want = ffn(one, i, lambda x: x)
+            other: list = []
+            ffn(ranks[1], i, lambda x, o=other: o.append(x) or x)
+            got = ffn(ranks[0], i, lambda x, o=other: x + o[0])
+            np.testing.assert_allclose(got.numpy(), want.numpy(), rtol=1e-5, atol=1e-5)
+
+
+def test_expert_placement_balances_and_checks_its_input() -> None:
+    from strands_decider.backends.neuron_model import expert_placement
+
+    assert expert_placement(None, 2, 8, 4) == [[[0, 1], [2, 3], [4, 5], [6, 7]]] * 2
+    rng = np.random.default_rng(0)
+    load = rng.pareto(1.5, (5, 128)).tolist()
+    for row, ranks in zip(load, expert_placement(load, 5, 128, 8), strict=True):
+        assert sorted(e for g in ranks for e in g) == list(range(128))
+        assert {len(g) for g in ranks} == {16}
+        per = [sum(row[e] for e in g) for g in ranks]
+        contiguous = [sum(row[r * 16 : (r + 1) * 16]) for r in range(8)]
+        assert max(per) <= max(contiguous)
+        assert max(per) <= sum(row) / 8 + max(row)  # LPT's bound
+    with pytest.raises(ValueError, match="entries"):
+        expert_placement([[1.0] * 7], 1, 8, 2)
+    with pytest.raises(ValueError, match="layers"):
+        expert_placement([[1.0] * 8], 2, 8, 2)
+
+
 def test_split_pass_state_chunks_stop_at_the_state(tmp_path) -> None:
     """The split pass's state attention in q_chunk rows (no NKI kernel): a state bucket that
     isn't a multiple of q_chunk gives the same rows as one unchunked pass."""

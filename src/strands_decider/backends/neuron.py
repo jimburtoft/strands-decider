@@ -10,6 +10,7 @@ what it would be alone (the `Backend` contract); the state is encoded once per p
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import operator
 import os
@@ -159,6 +160,16 @@ PACK_MAX_TOKENS: dict[str, int] = {_31B: 2048, _12B: 2048, _26B: 8192}
 # 30 questions 60.0 against 54.5, Typed Decisions 308 against 277; one copy of 64 cores (LNC=2):
 # 30 questions 117 ms at the median against 120 (docs/inference.md).
 COMPILER_FLAGS: dict[str, str] = {_26B: "--disable-legacy-codegen " + CC_FLAGS}
+
+
+def read_expert_load(path: str) -> list[list[float]]:
+    """An expert-load file: {"load": [[share of each expert] per MoE layer]}, written by
+    tools/neuron/expert_load.py from the routing of real traffic."""
+    with open(path, encoding="utf-8") as f:
+        load = json.load(f)["load"]
+    if not load or not all(isinstance(r, list) and r for r in load):
+        raise ValueError(f"{path}: 'load' must be a list of per-layer lists of expert shares")
+    return [[float(x) for x in r] for r in load]
 
 
 def base_model(path: str) -> str | None:
@@ -1433,6 +1444,11 @@ def load_backend(
     w = int(os.environ.get("STRANDS_NEURON_MOE_ROUTED_MAX_WORLD", ROUTED_MAX_WORLD))
     if w:
         opts["moe_routed_max_world"] = w
+    # Experts placed over the ranks by measured load (neuron_model.expert_placement):
+    # STRANDS_NEURON_EXPERT_LOAD names a JSON file of each layer's per-expert token shares
+    # (tools/neuron/expert_load.py writes one); "" or unset: contiguous ranges.
+    if v := os.environ.get("STRANDS_NEURON_EXPERT_LOAD"):
+        opts["expert_load"] = read_expert_load(v)
     # STRANDS_NEURON_PORT (the old process-group port) is ignored: the ranks meet through a file.
     if v := os.environ.get("STRANDS_NEURON_VISION"):
         opts["vision"] = v == "1"

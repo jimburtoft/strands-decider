@@ -895,6 +895,47 @@ class Shards:
             return sl[:, cols[0] : cols[1]]
         return sl[:]
 
+    def rows(self, key: str, ids: list[int]) -> Any:
+        """Rows `ids` of the tensor, in that order (each run of consecutive ids read as one slice)."""
+        import torch
+
+        sl = self.files[self.where[PREFIX + key]].get_slice(PREFIX + key)
+        parts, a = [], 0
+        for b in range(1, len(ids) + 1):
+            if b == len(ids) or ids[b] != ids[b - 1] + 1:
+                parts.append(sl[ids[a] : ids[b - 1] + 1])
+                a = b
+        return torch.cat(parts) if len(parts) > 1 else parts[0]
+
+
+def expert_placement(load: Any, layers: int, experts: int, world: int) -> list[list[list[int]]]:
+    """Each layer's experts per rank, [layer][rank] -> sorted global ids, `experts / world` each.
+    Without `load`, contiguous ranges (rank r: r * n .. (r + 1) * n - 1). With `load` [layers,
+    experts] (each expert's share of a layer's routed tokens), greedy longest-processing-time:
+    the experts in decreasing load, each to the least-loaded rank that has room, so every rank's
+    routed tokens (and with them its experts' time before the reduce-scatter) come out close to
+    even. Which rank holds an expert changes only which partial sum its tokens add to: the
+    result is the same up to the order of the reduction's terms."""
+    n = experts // world
+    if load is None:
+        return [[list(range(r * n, (r + 1) * n)) for r in range(world)] for _ in range(layers)]
+    out = []
+    for row in load:
+        if len(row) != experts:
+            raise ValueError(f"an expert load row has {len(row)} entries, not {experts}")
+        # stable: ties keep id order, so every rank computes the same placement
+        order = sorted(range(experts), key=lambda e: (-float(row[e]), e))
+        total = [0.0] * world
+        groups: list[list[int]] = [[] for _ in range(world)]
+        for e in order:
+            r = min((r for r in range(world) if len(groups[r]) < n), key=lambda r: (total[r], r))
+            groups[r].append(e)
+            total[r] += float(row[e])
+        out.append([sorted(g) for g in groups])
+    if len(out) != layers:
+        raise ValueError(f"the expert load has {len(out)} layers, the model {layers}")
+    return out
+
 
 # ------------------------------------------------------------------------------- the rank
 
@@ -1009,12 +1050,18 @@ class Rank:
         self.top_k = int(text.top_k_experts) if getattr(text, "enable_moe_block", False) else 0
         # The MLP kernel is for dense layers: a mixture-of-experts layer keeps gate/up as one matrix.
         self.mlp_kernel = self.mlp_kernel and not self.top_k
-        ex = (0, 0)
+        # Each layer's experts on this rank (global ids): contiguous ranges, or by measured load
+        # (opts expert_load, expert_placement).
+        local: list[list[int]] = []
         if self.top_k:
             if text.num_experts % world:
                 raise ValueError(f"{text.num_experts} experts don't split over {world} ranks")
-            el = text.num_experts // world
-            ex = (rank * el, (rank + 1) * el)
+            local = [
+                p[rank]
+                for p in expert_placement(
+                    opts.get("expert_load"), len(self.layer_types), text.num_experts, world
+                )
+            ]
         dup = max(1, world // text.num_attention_heads)  # ranks per query head (layer_shape)
         if dup & (dup - 1):
             raise ValueError(f"{world} ranks over {text.num_attention_heads} query heads")
@@ -1069,14 +1116,15 @@ class Rank:
             if self.mlp_kernel:
                 w["w_gu"] = torch.stack([gate.t(), up.t()])
             if self.top_k:
+                mine = torch.tensor(local[i])
                 w.update(
                     {
                         "r_proj": sh.get(p + "router.proj.weight").t(),  # [D, E]
                         "r_scale": sh.get(p + "router.scale"),
                         "r_pes": sh.get(p + "router.per_expert_scale"),
                         # [E, 2I, D] and [E, D, I] in the checkpoint; [D, n, 2I], [n, I, D] here.
-                        "e_gu": sh.get(p + "experts.gate_up_proj", rows=ex).permute(2, 0, 1),
-                        "e_down": sh.get(p + "experts.down_proj", rows=ex).transpose(1, 2),
+                        "e_gu": sh.rows(p + "experts.gate_up_proj", local[i]).permute(2, 0, 1),
+                        "e_down": sh.rows(p + "experts.down_proj", local[i]).transpose(1, 2),
                         "ln_post_ff_1": sh.get(p + "post_feedforward_layernorm_1.weight"),
                         "ln_post_ff_2": sh.get(p + "post_feedforward_layernorm_2.weight"),
                         "ln_pre_ff_2": sh.get(p + "pre_feedforward_layernorm_2.weight"),
@@ -1084,7 +1132,7 @@ class Rank:
                 )
             layer = {k: v.to(bf16).contiguous().to(dev) for k, v in w.items()}
             if self.top_k:
-                layer["e_ids"] = torch.arange(*ex, dtype=torch.float32).to(dev)
+                layer["e_ids"] = mine.to(torch.float32).to(dev)
             self.layers.append({k: layer.get(k) for k in self.names})
         vocab = text.vocab_size
         if vocab % world:
