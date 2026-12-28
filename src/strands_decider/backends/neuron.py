@@ -713,16 +713,16 @@ class NeuronBackend:
         Each request's rows are what `forward` gives it alone, up to rounding. The passes run in
         this thread, under one hold of the device for the whole call: waited for until `deadline`
         (time.monotonic(); None: no bound), then EngineBusy before any pass runs, so a call never
-        runs some passes and then discards them; RuntimeError once closed."""
-        out: list[np.ndarray | None] = [None] * len(requests)
+        runs some passes and then discards them. The readout runs after the device is released,
+        as in `forward`. RuntimeError once closed, also if close() comes between two passes."""
+        hidden: list[np.ndarray | None] = [None] * len(requests)
         can = [self.max_requests_per_pass > 1 and self._packable(s, q) for s, q in requests]
         timings: dict[str, float] = {}
         i = 0
         with self._device(deadline):
             while i < len(requests):
                 if not can[i]:
-                    hidden, t = self._passes_alone(*requests[i])
-                    out[i] = self.readout(hidden) if self.applies_readout else hidden
+                    hidden[i], t = self._passes_alone(*requests[i])
                     for k, v in t.items():
                         timings[k] = timings.get(k, 0.0) + v
                     i += 1
@@ -735,14 +735,17 @@ class NeuronBackend:
                 for grp in pass_groups(
                     sizes, self.max_requests_per_pass, self.pack_max_tokens, self.row_buckets[-1]
                 ):
+                    if self._closed:
+                        raise self._closed_error()
                     hidden_rows, t = self._run_packed([requests[run[g]] for g in grp])
                     for k, v in t.items():
                         timings[k] = timings.get(k, 0.0) + v
                     for g, h in zip(grp, hidden_rows, strict=True):
-                        out[run[g]] = self.readout(h) if self.applies_readout else h
+                        hidden[run[g]] = h
                 i = j
         self._set_timings(timings)
-        return [x for x in out if x is not None]
+        rows = [h for h in hidden if h is not None]
+        return [self.readout(h) for h in rows] if self.applies_readout else rows
 
     def _device(self, deadline: float | None) -> Any:
         """The device lock, waited for until `deadline` (time.monotonic(); None: no bound). Raises
@@ -920,6 +923,8 @@ class NeuronBackend:
         if len(state) <= self.joint_max:
             room = min(room, self.token_buckets[-1] - len(state))
         for run in passes(questions, room, self.row_buckets[-1]):
+            if self._closed:  # close() between two of the request's passes
+                raise self._closed_error()
             batch = self._pack(state, [questions[i] for i in run])
             out, t = self._run(batch)
             rows.extend(out[: len(run)])

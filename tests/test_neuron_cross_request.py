@@ -539,3 +539,46 @@ def test_the_engine_passes_its_queue_timeout_as_the_deadline(tmp_path) -> None:
     with pytest.raises(EngineBusy):
         engine.evaluate(Request.model_validate(request()))
     assert 6.0 < seen["left"] <= 7.0
+
+
+def test_forward_many_reads_out_after_it_releases_the_device() -> None:
+    """forward_many runs its passes under the device lock and its readout after releasing it, as
+    forward does, so a slow readout doesn't hold up another caller's pass."""
+    b = _FakeBackend(k=2)
+    held: list[bool] = []
+
+    def readout(h: np.ndarray) -> np.ndarray:
+        held.append(b._lock.locked())
+        return h + 1
+
+    b.applies_readout, b.readout = True, readout
+    big = ([5] * 10, [[6]] * 200)  # not packable: its own passes
+    reqs = [*_requests()[:2], big]
+    out = b.forward_many(reqs)
+    assert held == [False] * len(reqs)
+    for (state, qs), got in zip(reqs, out, strict=True):
+        np.testing.assert_array_equal(got, _want(state, qs) + 1)
+
+
+@pytest.mark.parametrize("packable", [True, False])
+def test_forward_many_stops_with_the_closed_error_between_passes(packable) -> None:
+    """close() while forward_many is in a pass: the call sends no further pass and raises the
+    backend's closed error, for packed groups and for a request's own passes alike."""
+    b = _FakeBackend(k=2, pass_s=0.2)
+    reqs = _requests() if packable else [([5] * 10, [[6]] * 200)]  # 2 groups / 2 passes
+    errors: list[str] = []
+
+    def call():
+        try:
+            b.forward_many(reqs)
+        except RuntimeError as e:
+            errors.append(str(e))
+
+    th = threading.Thread(target=call)
+    th.start()
+    time.sleep(0.05)  # in the first pass
+    b._closed = True  # what close() sets first
+    th.join(timeout=2.0)
+    assert not th.is_alive()
+    assert len(b.calls) == 1, len(b.calls)
+    assert errors and "closed" in errors[0]
