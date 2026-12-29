@@ -199,6 +199,55 @@ def test_experts_placed_by_load_give_the_same_layer(tmp_path) -> None:
             np.testing.assert_allclose(got.numpy(), want.numpy(), rtol=1e-5, atol=1e-5)
 
 
+@pytest.mark.parametrize("world", [2, 4])
+def test_split_experts_give_the_same_layer(tmp_path, world: int) -> None:
+    """With extra slots per rank (expert_split), the busiest experts run in parts on several
+    ranks, each part on its share of the tokens; the ranks' partial outputs still sum to one
+    rank's."""
+    from strands_decider.backends.neuron_model import MOE_NAMES, Rank, _ffn_moe, expert_slots
+
+    _tiny_checkpoint(tmp_path, moe=True)
+    load = [[30, 1, 1, 1, 1, 1, 1, 9]] * 6
+    slots = expert_slots(load, 6, 8, world, 1)
+    for lay in slots:
+        assert {len(g) for g in lay} == {8 // world + 1}
+        assert all(len({e for e, _, _ in g}) == len(g) for g in lay)  # no expert twice on a rank
+        parts = {(e, j, n) for g in lay for e, j, n in g}
+        assert {e for e, _, _ in parts} == set(range(8))
+        assert all({j for x, j, _ in parts if x == e} == set(range(n)) for e, _, n in parts)
+    assert max(n for g in slots[0] for e, _, n in g if e == 0) == world  # the hot one, split most
+    opts = {"device": "cpu", "dtype": "float32", "compile": False, "max_positions": 64}
+    one = Rank(str(tmp_path), 1, 0, opts)
+    split = {**opts, "expert_load": load, "expert_split": 1}
+    ranks = [Rank(str(tmp_path), world, r, split) for r in range(world)]
+    assert tuple(ranks[0].layers[0]["e_ids"].shape) == (3, 8 // world + 1)
+    h = torch.randn(13, 64, generator=torch.Generator().manual_seed(4))
+
+    def ffn(rank, i, reduce):
+        w = rank.layers[i]
+        return _ffn_moe(
+            h,
+            w["w_gu"],
+            w["w_down"],
+            w["ln_pre_ff"],
+            w["ln_post_ff"],
+            tuple(w[k] for k in MOE_NAMES),
+            one.eps,
+            reduce,
+            None,
+            one.top_k,
+        )
+
+    with torch.no_grad():
+        for i in range(len(one.layers)):
+            want = ffn(one, i, lambda x: x)
+            others: list = []
+            for r in ranks[1:]:
+                ffn(r, i, lambda x, o=others: o.append(x) or x)
+            got = ffn(ranks[0], i, lambda x, o=others: x + sum(o))
+            np.testing.assert_allclose(got.numpy(), want.numpy(), rtol=1e-5, atol=1e-5)
+
+
 def test_expert_placement_balances_and_checks_its_input() -> None:
     from strands_decider.backends.neuron_model import expert_placement
 

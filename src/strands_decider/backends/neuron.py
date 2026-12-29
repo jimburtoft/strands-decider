@@ -1449,6 +1449,11 @@ def load_backend(
     # (tools/neuron/expert_load.py writes one); "" or unset: contiguous ranges.
     if v := os.environ.get("STRANDS_NEURON_EXPERT_LOAD"):
         opts["expert_load"] = read_expert_load(v)
+        # ...and this many more expert slots per rank, for parts of the busiest experts
+        # (neuron_model.expert_slots): where a rank holds few experts, one busy expert is most of
+        # its load, and only splitting it evens the ranks out.
+        if v := os.environ.get("STRANDS_NEURON_EXPERT_SPLIT"):
+            opts["expert_split"] = int(v)
     # STRANDS_NEURON_PORT (the old process-group port) is ignored: the ranks meet through a file.
     if v := os.environ.get("STRANDS_NEURON_VISION"):
         opts["vision"] = v == "1"

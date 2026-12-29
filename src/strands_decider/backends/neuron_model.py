@@ -535,8 +535,16 @@ def _ffn_moe(
     if gather is not None:
         x, route = gather(x), gather(route)
     k = route.shape[1] // 2
-    hit = (route[:, k:, None] == e_ids[None, None, :]).to(torch.float32)
-    comb = (hit * route[:, :k, None]).sum(1)  # [T, local experts]
+    if e_ids.dim() == 2:
+        # [3, n]: each slot's expert, part and number of parts (expert_slots): a part takes the
+        # tokens whose index % parts is its part
+        t_ix = torch.arange(x.shape[0], device=h.device, dtype=torch.float32)[:, None]
+        mine = (torch.remainder(t_ix, e_ids[2][None, :]) == e_ids[1][None, :]).to(torch.float32)
+        hit = (route[:, k:, None] == e_ids[0][None, None, :]).to(torch.float32)
+        comb = (hit * route[:, :k, None]).sum(1) * mine  # [T, local slots]
+    else:
+        hit = (route[:, k:, None] == e_ids[None, None, :]).to(torch.float32)
+        comb = (hit * route[:, :k, None]).sum(1)  # [T, local experts]
     x1, x2 = x[:, :d], x[:, d:]
 
     gu = torch.matmul(x1, w_gu)
@@ -937,6 +945,54 @@ def expert_placement(load: Any, layers: int, experts: int, world: int) -> list[l
     return out
 
 
+def expert_slots(
+    load: Any, layers: int, experts: int, world: int, extra: int
+) -> list[list[list[tuple[int, int, int]]]]:
+    """Like expert_placement, with `extra` more expert slots per rank, each holding one part of a
+    busy expert: [layer][rank] -> (expert, part, parts), sorted. An expert in `parts` parts runs
+    part j on tokens t with t % parts == j, each part on another rank. The parts go to the
+    experts with the most load per part, then all parts, heaviest first, to the least-loaded rank
+    that has room and none of that expert yet. Every token still reaches each of its experts
+    once, so the sum is the same up to the order of its terms."""
+    n = experts // world + extra
+    if load is None or extra < 1:
+        base = expert_placement(load, layers, experts, world)
+        return [[[(e, 0, 1) for e in g] for g in lay] for lay in base]
+    out = []
+    for row in load:
+        if len(row) != experts:
+            raise ValueError(f"an expert load row has {len(row)} entries, not {experts}")
+        w = [max(float(x), 0.0) for x in row]
+        parts = [1] * experts
+        for _ in range(world * n - experts):
+            e = max(
+                (e for e in range(experts) if parts[e] < world),
+                key=lambda e: (w[e] / parts[e], -e),
+            )
+            parts[e] += 1
+        items = sorted(
+            ((e, j) for e in range(experts) for j in range(parts[e])),
+            key=lambda it: (-w[it[0]] / parts[it[0]], it[0], it[1]),
+        )
+        total = [0.0] * world
+        groups: list[list[tuple[int, int, int]]] = [[] for _ in range(world)]
+        for e, j in items:
+            r = min(
+                (
+                    r
+                    for r in range(world)
+                    if len(groups[r]) < n and all(x[0] != e for x in groups[r])
+                ),
+                key=lambda r: (total[r], r),
+            )
+            groups[r].append((e, j, parts[e]))
+            total[r] += w[e] / parts[e]
+        out.append([sorted(g) for g in groups])
+    if len(out) != layers:
+        raise ValueError(f"the expert load has {len(out)} layers, the model {layers}")
+    return out
+
+
 # ------------------------------------------------------------------------------- the rank
 
 
@@ -1050,16 +1106,33 @@ class Rank:
         self.top_k = int(text.top_k_experts) if getattr(text, "enable_moe_block", False) else 0
         # The MLP kernel is for dense layers: a mixture-of-experts layer keeps gate/up as one matrix.
         self.mlp_kernel = self.mlp_kernel and not self.top_k
-        # Each layer's experts on this rank (global ids): contiguous ranges, or by measured load
-        # (opts expert_load, expert_placement).
-        local: list[list[int]] = []
+        # Each layer's expert slots on this rank, (global id, part, parts): contiguous ranges, or by
+        # measured load (opts expert_load, expert_placement), with opts expert_split more slots per
+        # rank for parts of the busiest experts (expert_slots).
+        local: list[list[tuple[int, int, int]]] = []
+        self.expert_split = int(opts.get("expert_split", 0)) if opts.get("expert_load") else 0
+        if (
+            self.expert_split
+            and self.on_neuron
+            and (text.num_experts // world + self.expert_split) % _lnc()
+        ):
+            # find_nonzero_indices (the routed path's token lists) splits a rank's slots over the
+            # logical core's physical cores
+            raise ValueError(
+                f"{text.num_experts // world + self.expert_split} expert slots per rank don't split"
+                f" over {_lnc()} physical cores: STRANDS_NEURON_EXPERT_SPLIT must keep them even"
+            )
         if self.top_k:
             if text.num_experts % world:
                 raise ValueError(f"{text.num_experts} experts don't split over {world} ranks")
             local = [
                 p[rank]
-                for p in expert_placement(
-                    opts.get("expert_load"), len(self.layer_types), text.num_experts, world
+                for p in expert_slots(
+                    opts.get("expert_load"),
+                    len(self.layer_types),
+                    text.num_experts,
+                    world,
+                    self.expert_split,
                 )
             ]
         dup = max(1, world // text.num_attention_heads)  # ranks per query head (layer_shape)
@@ -1116,15 +1189,15 @@ class Rank:
             if self.mlp_kernel:
                 w["w_gu"] = torch.stack([gate.t(), up.t()])
             if self.top_k:
-                mine = torch.tensor(local[i])
+                ids = [e for e, _, _ in local[i]]
                 w.update(
                     {
                         "r_proj": sh.get(p + "router.proj.weight").t(),  # [D, E]
                         "r_scale": sh.get(p + "router.scale"),
                         "r_pes": sh.get(p + "router.per_expert_scale"),
                         # [E, 2I, D] and [E, D, I] in the checkpoint; [D, n, 2I], [n, I, D] here.
-                        "e_gu": sh.rows(p + "experts.gate_up_proj", local[i]).permute(2, 0, 1),
-                        "e_down": sh.rows(p + "experts.down_proj", local[i]).transpose(1, 2),
+                        "e_gu": sh.rows(p + "experts.gate_up_proj", ids).permute(2, 0, 1),
+                        "e_down": sh.rows(p + "experts.down_proj", ids).transpose(1, 2),
                         "ln_post_ff_1": sh.get(p + "post_feedforward_layernorm_1.weight"),
                         "ln_post_ff_2": sh.get(p + "post_feedforward_layernorm_2.weight"),
                         "ln_pre_ff_2": sh.get(p + "pre_feedforward_layernorm_2.weight"),
@@ -1132,7 +1205,11 @@ class Rank:
                 )
             layer = {k: v.to(bf16).contiguous().to(dev) for k, v in w.items()}
             if self.top_k:
-                layer["e_ids"] = mine.to(torch.float32).to(dev)
+                slots = torch.tensor(local[i], dtype=torch.float32)  # [n, 3]
+                # Without split experts, the ids alone ([n], contiguous): the graphs of the
+                # contiguous layout.
+                ids_t = slots.t() if self.expert_split else slots[:, 0]
+                layer["e_ids"] = ids_t.contiguous().to(dev)
             self.layers.append({k: layer.get(k) for k in self.names})
         vocab = text.vocab_size
         if vocab % world:
