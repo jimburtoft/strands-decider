@@ -6,6 +6,7 @@ final-norm row against the reference run of its own prompt under prefix_bidir. N
 from __future__ import annotations
 
 import json
+from typing import Any
 
 import numpy as np
 import pytest
@@ -325,3 +326,101 @@ def test_layers_per_graph_follow_the_layout(tmp_path, moe: bool, world: int, wan
     finally:
         nm.Shards = orig  # type: ignore[misc]
     assert got == [want, 2]
+
+
+class _Group:
+    """In-process collectives over some of the ranks, each rank a thread (sum, then each rank's
+    slice; or the ranks' tensors concatenated), in the order the members are listed."""
+
+    def __init__(self, members: list[int]):
+        import threading
+
+        self.members, self.buf = members, {}
+        self.barrier = threading.Barrier(len(members))
+
+    def _run(self, rank: int, x, fn):
+        self.buf[rank] = x
+        self.barrier.wait()
+        out = fn([self.buf[r] for r in self.members], self.members.index(rank))
+        self.barrier.wait()
+        return out
+
+    def scatter(self, rank: int):
+        def f(x):
+            return self._run(rank, x, lambda xs, i: torch.stack(xs).sum(0).chunk(len(xs))[i])
+
+        return f
+
+    def gather(self, rank: int):
+        return lambda x: self._run(rank, x, lambda xs, i: torch.cat(xs))
+
+
+def _threaded_ranks(path, world: int, opts: dict, batch):
+    """Every rank's Rank.forward on its own thread, with _Group collectives; rank 0's rows."""
+    import threading
+
+    from strands_decider.backends.neuron_model import Rank
+
+    ranks = [Rank(str(path), world, r, opts) for r in range(world)]
+    whole = _Group(list(range(world)))
+    heads = ranks[0].text.num_attention_heads
+    blocks = [_Group(list(range(b * heads, (b + 1) * heads))) for b in range(world // heads)]
+    same = [_Group(list(range(j, world, heads))) for j in range(heads)]
+    for r, rank in enumerate(ranks):
+        rank.reduce, rank.gather = whole.scatter(r), whole.gather(r)
+        if rank.q_split > 1:
+            b = blocks[r // heads]
+            rank.row_collectives = (b.gather(r), b.scatter(r), same[r % heads].gather(r))
+    out: dict[int, Any] = {}
+
+    def run(r: int) -> None:
+        with torch.no_grad():
+            out[r] = ranks[r].forward(batch)[0]
+
+    ts = [threading.Thread(target=run, args=(r,)) for r in range(world)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    return ranks, out[0]
+
+
+def test_ranks_of_a_head_split_its_tokens(tmp_path, monkeypatch) -> None:
+    """8 ranks over 4 query heads: each head on 2 ranks. With attn_row_split, each of them
+    projects and attends half the joint pass's rows (the other half's keys and values gathered
+    from the head's other rank) and o_proj sums over the 4 ranks of a row block; the rows read
+    are the ones every rank computing every row gives, and one rank's."""
+    import torch.distributed as dist
+
+    from strands_decider.backends.neuron import pack_many
+
+    _tiny_checkpoint(tmp_path, moe=True)
+    rng = np.random.default_rng(5)
+    reqs = [
+        (
+            [int(x) for x in rng.integers(1, 512, n)],
+            [[int(x) for x in rng.integers(1, 512, m)] for m in ms],
+        )
+        for n, ms in ((23, (5, 1, 9)), (17, (4, 6)))
+    ]
+    batch = pack_many(reqs, pad_id=0)
+    opts = {"device": "cpu", "dtype": "float32", "compile": False, "max_positions": 1024}
+    monkeypatch.setattr(dist, "new_group", lambda ranks: None)
+    from strands_decider.backends.neuron_model import Rank
+
+    with torch.no_grad():
+        want = Rank(str(tmp_path), 1, 0, opts).forward(batch)[0]
+    ranks, every = _threaded_ranks(tmp_path, 8, opts, batch)
+    assert ranks[0].q_split == 1
+    split_opts = {**opts, "attn_row_split": True, "attn_row_split_min": 0}
+    ranks, split = _threaded_ranks(tmp_path, 8, split_opts, batch)
+    assert [r.q_split for r in ranks] == [2] * 8
+    assert ranks[5]._row_ids  # rank 5: the second block of rows
+    t = len(batch["ids"])
+    assert ranks[5]._row_ids[t].tolist() == list(range(t // 2, t))
+    # the same sums in another order (float32)
+    np.testing.assert_allclose(split, every, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(split, want, rtol=1e-4, atol=1e-4)
+    # below attn_row_split_min tokens, every rank computes every row
+    ranks, _ = _threaded_ranks(tmp_path, 8, {**opts, "attn_row_split": True}, batch)
+    assert t < 512 and not ranks[5]._row_ids

@@ -106,6 +106,8 @@ MEASURED: dict[str, tuple[str, ...]] = {
     "nki_joint": (_26B, _31B, _E2B, _E4B, _12B),
     "packing": (_26B, _31B, _E2B, _E4B, _12B),
     "vision": (_26B, _31B, _E2B, _E4B, _12B),
+    # more ranks than query heads (16 on the 26B-A4B): 1 x 64 and 1 x 32 at LNC=2
+    "attn_row_split": (_26B,),
 }
 
 
@@ -1425,6 +1427,17 @@ def load_backend(
             opts["nki_joint_min_tile_split"] = NKI_JOINT_MIN_TILE_SPLIT[base]
     if v := os.environ.get("STRANDS_NEURON_LAYERS_PER_GRAPH"):
         opts["layers_per_graph"] = int(v)
+    # With more ranks than query heads, the ranks of a head split its tokens in the joint pass's
+    # torch attention (neuron_model.Rank.q_split): on by default for the checkpoints in MEASURED.
+    opts["attn_row_split"] = (
+        os.environ.get(
+            "STRANDS_NEURON_ATTN_ROW_SPLIT",
+            "1" if measured_default(path, "attn_row_split") else "0",
+        )
+        == "1"
+    )
+    if v := os.environ.get("STRANDS_NEURON_ATTN_ROW_SPLIT_MIN"):
+        opts["attn_row_split_min"] = int(v)
     if os.environ.get("STRANDS_NEURON_MLP_KERNEL") == "1":
         opts["mlp_kernel"] = True
     if v := os.environ.get("STRANDS_NEURON_MLP_KERNEL_MIN"):

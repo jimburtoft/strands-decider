@@ -248,10 +248,20 @@ def decoder_layer(
     return_kv: bool = False,
     mlp_kernel: bool = False,
     nki_joint: bool = False,
+    q_split: int = 1,
+    row_collectives: tuple[Any, Any, Any] | None = None,
 ) -> Any:
     """One Gemma4TextDecoderLayer over a packed prompt h [T, D] (T = state bucket + question
     bucket), on one rank's heads and MLP columns, the projection weights stored [in, out];
     `reduce` sums the row-parallel outputs.
+    With `q_split` > 1 (the joint pass without nki_joint, sequence parallelism, q_split ranks per
+    query head), the ranks of a head split its tokens into q_split blocks instead of each
+    computing the same attention over all of them: this rank projects and attends only its
+    block's rows, attn_rows [T / q_split] (int64), over every row's keys. `row_collectives` holds
+    an all-gather and a reduce-scatter over the ranks of the row block (one per head) and an
+    all-gather over the ranks of this rank's head (one per block, in block order): the normed
+    input is gathered over the block, the keys and values over the head, and o_proj is
+    reduce-scattered over the block back to the rank's token slice.
     With `gather` (sequence parallelism), h is this rank's slice of the tokens [T / ranks, D],
     `gather` all-gathers the normed input before each projection, and `reduce` is a
     reduce-scatter back to the slice: the norms and residual adds run on 1/ranks of the tokens.
@@ -270,7 +280,15 @@ def decoder_layer(
     hd, ql, kvl, g = shape.head_dim, shape.q_local, shape.kv_local, shape.group
 
     x = _rms(h, ln_in, eps)
-    qkv = torch.matmul(x if gather is None else gather(x), w_qkv)
+    by_rows = sb == 0 and q_split > 1 and not nki_joint and row_collectives is not None
+    if by_rows:
+        assert row_collectives is not None
+        gather_rows, reduce_rows, gather_heads = row_collectives
+        # The row block's tokens [T / q_split, D] only: their queries, keys and values.
+        cos, sin = torch.index_select(cos, 0, attn_rows), torch.index_select(sin, 0, attn_rows)
+        qkv = torch.matmul(gather_rows(x), w_qkv)
+    else:
+        qkv = torch.matmul(x if gather is None else gather(x), w_qkv)
     t = qkv.shape[0]
     q = qkv[:, : ql * hd].reshape(t, ql, hd)
     k = qkv[:, ql * hd : (ql + kvl) * hd].reshape(t, kvl, hd)
@@ -278,16 +296,46 @@ def decoder_layer(
     q = _rope(_rms(q, q_norm, eps), cos, sin)
     k = _rope(_rms(k, k_norm, eps), cos, sin)
     v = _rms(v, None, eps)
+    tq = t
+    if by_rows:  # every row's keys and values, from the head's other ranks
+        kv = gather_heads(torch.cat([k, v], dim=-1).reshape(tq, 2 * kvl * hd))
+        k, v = kv.reshape(-1, kvl, 2 * hd).split(hd, dim=-1)
+        t = k.shape[0]
     q_rows, k_rows, v_rows = q, k, v  # [T, heads, hd]
 
     # [kv, group * T, hd]: the query heads of one kv head side by side, no repeated keys.
-    q = q.permute(1, 0, 2).reshape(kvl, g, t, hd)
+    q = q.permute(1, 0, 2).reshape(kvl, g, tq, hd)
     k = k.permute(1, 0, 2)
     v = v.permute(1, 0, 2)
 
     zero = torch.zeros((), dtype=torch.float32, device=h.device)
     neg = torch.full((), NEG, dtype=torch.float32, device=h.device)
-    if sb == 0 and nki_joint:
+    o_reduce = None
+    if by_rows:
+        # This rank's block of query rows (attn_rows) over every key; the head's other ranks take
+        # the other blocks. o_proj then sums one copy of each head over the ranks of the block
+        # instead of q_split copies scaled by 1 / q_split over all ranks: w_o's power-of-two
+        # scale is undone, exactly.
+        n, row_ids = tq, attn_rows
+        qr, sr = torch.index_select(qid, 0, row_ids), torch.index_select(state_valid, 0, row_ids)
+        own = sr[:, None] == state_valid[None, :]
+        allowed = ((qid[None, :] <= STATE) & own) | (
+            (qr[:, None] == qid[None, :]) & (qid[None, :] >= 0)
+        )
+        bias = torch.where(allowed, zero, neg)  # [T / q_split, T]
+        chunk = q_chunk if q_chunk and q_chunk < n else n
+        outs = []
+        for c in range(0, n, chunk):
+            m = min(chunk, n - c)
+            qc = q[:, :, c : c + m].reshape(kvl, g * m, hd)
+            bc = bias[None, c : c + m].expand(g, -1, -1).reshape(g * m, t)
+            outs.append(_attend(qc, k, v, bc).reshape(kvl, g, m, hd))
+        attn = torch.cat(outs, dim=2).reshape(ql, n, hd).permute(1, 0, 2).reshape(n, ql * hd)
+
+        def o_reduce(y: Any) -> Any:
+            return reduce_rows(y * q_split)
+
+    elif sb == 0 and nki_joint:
         # The same attention in one NKI pass that skips the masked key tiles (neuron_attn_nki).
         from .neuron_attn_nki import strands_attention
 
@@ -330,6 +378,7 @@ def decoder_layer(
             moe_w,
             top_k,
             moe_routed_min,
+            o_reduce,
         )
         return (h, k, v) if return_kv else h
     state_bias = torch.where(state_valid, zero, neg)[None, :]  # [1, Sb]
@@ -434,14 +483,15 @@ def _mlp_half(
     moe_w: tuple[Any, ...] = (),
     top_k: int = 0,
     moe_routed_min: int = 0,
+    o_reduce: Any = None,
 ) -> Any:
     """The rest of the layer after attention: o_proj, the residual, the MLP (with the experts
     beside it when the layer has them), the per-layer input (when `ple` holds its weights and
     input), the layer scalar. With `mlp_kernel`, w_gu is [2, in, out] (gate, up) and nkilib's
-    MLP kernel runs the MLP."""
+    MLP kernel runs the MLP. `o_reduce` (default `reduce`) sums o_proj's outputs."""
     import torch
 
-    h = h + _rms(reduce(torch.matmul(attn, w_o)), ln_post_attn, eps)
+    h = h + _rms((o_reduce or reduce)(torch.matmul(attn, w_o)), ln_post_attn, eps)
     if moe_w:
         h = h + _ffn_moe(
             h,
@@ -1062,6 +1112,36 @@ class Rank:
                 return fc.all_reduce(x, "sum", group)
 
             self.reduce, self.gather, self.allreduce = scatter, gather, allreduce
+        # More ranks than query heads (each head on world / heads ranks, layer_shape): with
+        # attn_row_split, in the joint pass's torch attention a head's ranks split its tokens
+        # into blocks (rank r: block r // heads) instead of each computing the same attention
+        # over all of them. The collectives of a block run over its ranks (one per head: b *
+        # heads .. b * heads + heads - 1), the keys' and values' over a head's (one per block).
+        heads = int(text.num_attention_heads)
+        self.q_split = world // heads if world > heads and opts.get("attn_row_split") else 1
+        # ...on joint passes of at least this many tokens: on shorter ones the keys' and values'
+        # gather costs more than the attention it saves (1 x 32, JevBench one question).
+        self.row_split_min = int(opts.get("attn_row_split_min", 512))
+        self.row_collectives: tuple[Any, Any, Any] | None = None
+        self._row_ids: dict[int, Any] = {}
+        if self.q_split > 1:
+            # every rank creates every group, in the same order
+            blocks = [
+                dist.new_group(list(range(b * heads, (b + 1) * heads))) for b in range(self.q_split)
+            ]
+            same = [dist.new_group(list(range(j, world, heads))) for j in range(heads)]
+            block, head = blocks[rank // heads], same[rank % heads]
+
+            def gather_rows(x: Any) -> Any:
+                return fc.all_gather_tensor(x, 0, block)
+
+            def reduce_rows(x: Any) -> Any:
+                return fc.reduce_scatter_tensor(x, "sum", 0, block)
+
+            def gather_heads(x: Any) -> Any:
+                return fc.all_gather_tensor(x, 0, head)
+
+            self.row_collectives = (gather_rows, reduce_rows, gather_heads)
         # The split pass (long states) runs the state's attention with the NKI flash kernel.
         self.nki_state = bool(opts.get("nki_state", True)) and self.on_neuron
         # Routed experts (neuron_moe_nki) on packed prompts of at least this many tokens; 0: off.
@@ -1349,6 +1429,7 @@ class Rank:
                 return_kv=shared,
                 mlp_kernel=self.mlp_kernel and sb + _pb >= self.mlp_kernel_min,
                 nki_joint=self.nki_joint and sb + _pb >= self.nki_joint_min,
+                **self._row_split(sb, _pb),
             )
         else:
             _, lt, sb, _pb = key
@@ -1366,11 +1447,21 @@ class Rank:
                 return_kv=shared,
                 mlp_kernel=self.mlp_kernel and sb + _pb >= self.mlp_kernel_min,
                 nki_joint=self.nki_joint and sb + _pb >= self.nki_joint_min,
+                **self._row_split(sb, _pb),
             )
         if self.compiled and self.on_neuron:
             f = torch.compile(f, backend="neuron", fullgraph=True, dynamic=False)
         self._fns[key] = f
         return f
+
+    def _row_split(self, sb: int, pb: int) -> dict[str, Any]:
+        """decoder_layer's q_split / row_collectives for a bucket: the joint pass's torch
+        attention only (the split pass and NKI joint attention keep every row on every rank)."""
+        if self.q_split == 1 or sb or pb < self.row_split_min:
+            return {}
+        if self.nki_joint and pb >= self.nki_joint_min:
+            return {}
+        return {"q_split": self.q_split, "row_collectives": self.row_collectives}
 
     def forward(self, batch: dict[str, np.ndarray]) -> tuple[np.ndarray | None, dict[str, float]]:
         """One packed pass; returns the final-norm rows (rank 0) and timings. The rank keeps an
@@ -1409,6 +1500,13 @@ class Rank:
             self.nki_passes += 1
         else:  # unused by the graphs: placeholders of fixed shape
             a_rows = a_tiles = a_state = state_valid
+            if self._row_split(sb, pb):  # this rank's block of query rows
+                t = sb + pb
+                if t not in self._row_ids:
+                    n = t // self.q_split
+                    b = self.rank // (self.world // self.q_split)
+                    self._row_ids[t] = torch.arange(b * n, (b + 1) * n, dtype=torch.int64).to(dev)
+                a_rows = self._row_ids[t]
         timings: dict[str, float] = {}
         n_layers, ns = len(self.layer_types), self.first_shared
         imgs: dict[str, Any] | None = batch.get("images")  # type: ignore[assignment]
