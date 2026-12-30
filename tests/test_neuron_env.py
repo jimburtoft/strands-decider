@@ -543,6 +543,10 @@ def test_packing_is_off_by_default_for_unmeasured_checkpoints(monkeypatch) -> No
 @pytest.mark.parametrize(
     ("measured", "env", "want"),
     [
+        (True, {}, {"moe_gather_once": True}),
+        (True, {"STRANDS_NEURON_MOE_GATHER_ONCE": "0"}, {"moe_gather_once": False}),
+        (False, {}, {"moe_gather_once": False}),
+        (False, {"STRANDS_NEURON_MOE_GATHER_ONCE": "1"}, {"moe_gather_once": True}),
         (True, {"STRANDS_NEURON_EXPERT_LOAD": "L"}, {"expert_split_min": 2048}),
         (
             True,
@@ -552,12 +556,14 @@ def test_packing_is_off_by_default_for_unmeasured_checkpoints(monkeypatch) -> No
     ],
 )
 def test_moe_variables_reach_the_backend(tmp_path, monkeypatch, measured, env, want) -> None:
-    """Split experts run whole below 2,048 tokens by default; the variable wins."""
+    """One gathered copy of the MoE input is on by default where measured, and split experts run
+    whole below 2,048 tokens by default; the variables win."""
     monkeypatch.setattr(neuron, "NeuronBackend", _Stub)
     monkeypatch.setattr(neuron, "measured_default", lambda path, feature: measured)
     monkeypatch.setattr(neuron, "read_expert_load", lambda path: [[1.0]])
     monkeypatch.setenv("STRANDS_NEURON_TP", "2")
     for k in (
+        "STRANDS_NEURON_MOE_GATHER_ONCE",
         "STRANDS_NEURON_EXPERT_LOAD",
         "STRANDS_NEURON_EXPERT_SPLIT_MIN",
     ):

@@ -111,6 +111,8 @@ MEASURED: dict[str, tuple[str, ...]] = {
     "vision": (_26B, _31B, _E2B, _E4B, _12B),
     # more ranks than query heads (16 on the 26B-A4B): 1 x 64 and 1 x 32 at LNC=2
     "attn_row_split": (_26B,),
+    # a mixture of experts: 1 x 64, 1 x 32, 1 x 16 at LNC=2 and 16 x 8 at LNC=1
+    "moe_gather_once": (_26B,),
 }
 
 
@@ -1475,6 +1477,15 @@ def load_backend(
         opts["expert_split_min"] = int(
             os.environ.get("STRANDS_NEURON_EXPERT_SPLIT_MIN", EXPERT_SPLIT_MIN)
         )
+    # A mixture of experts' layers gather one normed copy of the rows instead of the two
+    # pre-feed-forward norms' (neuron_model._ffn_moe): on by default where measured.
+    opts["moe_gather_once"] = (
+        os.environ.get(
+            "STRANDS_NEURON_MOE_GATHER_ONCE",
+            "1" if measured_default(path, "moe_gather_once") else "0",
+        )
+        == "1"
+    )
     # STRANDS_NEURON_PORT (the old process-group port) is ignored: the ranks meet through a file.
     if v := os.environ.get("STRANDS_NEURON_VISION"):
         opts["vision"] = v == "1"

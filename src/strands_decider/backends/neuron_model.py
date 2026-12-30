@@ -263,7 +263,7 @@ def decoder_layer(
     all-gather over the ranks of this rank's head (one per block, in block order): the normed
     input is gathered over the block, the keys and values over the head, and o_proj is
     reduce-scattered over the block back to the rank's token slice. `moe_kw`: _ffn_moe's
-    primary / split_min.
+    gather_once / primary / split_min.
     With `gather` (sequence parallelism), h is this rank's slice of the tokens [T / ranks, D],
     `gather` all-gathers the normed input before each projection, and `reduce` is a
     reduce-scatter back to the slice: the norms and residual adds run on 1/ranks of the tokens.
@@ -558,6 +558,7 @@ def _ffn_moe(
     gather: Any,
     top_k: int,
     routed_min: int = 0,
+    gather_once: bool = False,
     primary: int = 0,
     split_min: int = 0,
 ) -> Any:
@@ -574,7 +575,8 @@ def _ffn_moe(
     and one down projection, e_down [n, I, D], that sums them. From `routed_min` tokens (on a
     NeuronCore), each local expert runs on its routed tokens only instead (neuron_moe_nki): the
     same sum without the rows whose weight is 0. One reduce(-scatter) sums both branches' outputs
-    over the ranks. With split experts
+    over the ranks. With `gather_once`, ln_pre_ff and ln_pre_ff_2 are already in w_gu's and
+    e_gu's rows and one normed copy of the rows is gathered. With split experts
     (e_ids [3, n]), passes of fewer than `split_min` tokens run the first `primary` slots only,
     each on all its expert's tokens."""
     import torch
@@ -593,11 +595,22 @@ def _ffn_moe(
     # so every rank runs the same compiled graph.
     route = torch.cat([top_w, top_i.to(torch.float32)], dim=-1)
     k = top_k
-    x = torch.cat([_rms(h, ln_pre_ff, eps), _rms(h, ln_pre_ff_2, eps)], dim=-1)
-    if gather is not None:
-        x, route = gather(x), gather(route)
-    x1, x2 = x[:, :d], x[:, d:]
-    r_w, r_i = route[:, :k], route[:, k:]
+    if gather_once:
+        # The pre-feed-forward norms' weights are folded into w_gu's and e_gu's rows (Rank), so
+        # both branches take the same normed rows: one copy [T, D] is gathered instead of two.
+        # (The routes stay a gather of their own: gathered as columns of the same rows, the
+        # slices out of the gathered rows cost more than a second gather.)
+        x1 = _rms(h, None, eps)
+        if gather is not None:
+            x1, route = gather(x1), gather(route)
+        x2 = x1
+        r_w, r_i = route[:, :k], route[:, k:]
+    else:
+        x = torch.cat([_rms(h, ln_pre_ff, eps), _rms(h, ln_pre_ff_2, eps)], dim=-1)
+        if gather is not None:
+            x, route = gather(x), gather(route)
+        x1, x2 = x[:, :d], x[:, d:]
+        r_w, r_i = route[:, :k], route[:, k:]
     t = x2.shape[0]
     n = e_gu.shape[1]
     # Split experts ([3, n] slots, expert_slots) on a pass shorter than split_min: each rank's
@@ -1238,6 +1251,10 @@ class Rank:
         # slots, each on all its expert's tokens (_ffn_moe; the parts' slots cost more there
         # than the balance gains).
         self.expert_split_min = int(opts.get("expert_split_min", 0)) if self.expert_split else 0
+        # The mixture-of-experts layers gather one normed copy of the rows, with ln_pre_ff /
+        # ln_pre_ff_2 folded into the dense MLP's and the experts' gate/up rows
+        # (moe_gather_once; _ffn_moe).
+        self.moe_gather_once = bool(opts.get("moe_gather_once", False)) and bool(self.top_k)
         if self.top_k:
             if text.num_experts % world:
                 raise ValueError(f"{text.num_experts} experts don't split over {world} ranks")
@@ -1304,6 +1321,8 @@ class Rank:
                     w[k] = w[k].t()
             if self.mlp_kernel:
                 w["w_gu"] = torch.stack([gate.t(), up.t()])
+            if self.moe_gather_once:  # w_gu [D, 2I]: its rows times ln_pre_ff, in float32
+                w["w_gu"] = w["w_gu"].float() * w["ln_pre_ff"].float()[:, None]
             if self.top_k:
                 ids = [e for e, _, _ in local[i]]
                 w.update(
@@ -1319,6 +1338,8 @@ class Rank:
                         "ln_pre_ff_2": sh.get(p + "pre_feedforward_layernorm_2.weight"),
                     }
                 )
+                if self.moe_gather_once:  # e_gu [D, n, 2I]
+                    w["e_gu"] = w["e_gu"].float() * w["ln_pre_ff_2"].float()[:, None, None]
             layer = {k: v.to(bf16).contiguous().to(dev) for k, v in w.items()}
             if self.top_k:
                 slots = torch.tensor(local[i], dtype=torch.float32)  # [n, 3]
@@ -1493,11 +1514,15 @@ class Rank:
         return f
 
     def _moe_kw(self) -> dict[str, Any] | None:
-        """decoder_layer's moe_kw (_ffn_moe's primary / split_min), or None without split
-        experts' short passes (the graphs of before)."""
-        if not self.expert_split_min:
+        """decoder_layer's moe_kw (_ffn_moe's gather_once / primary / split_min), or None when
+        both are off (the graphs of before)."""
+        if not (self.moe_gather_once or self.expert_split_min):
             return None
-        return {"primary": self.text.num_experts // self.world, "split_min": self.expert_split_min}
+        kw: dict[str, Any] = {"gather_once": self.moe_gather_once}
+        if self.expert_split_min:
+            kw["primary"] = self.text.num_experts // self.world
+            kw["split_min"] = self.expert_split_min
+        return kw
 
     def _row_split(self, sb: int, pb: int) -> dict[str, Any]:
         """decoder_layer's q_split / row_collectives for a bucket: the joint pass's torch

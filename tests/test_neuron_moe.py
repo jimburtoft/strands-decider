@@ -255,9 +255,12 @@ def test_split_experts_give_the_same_layer(tmp_path, world: int) -> None:
 
 
 @pytest.mark.parametrize("world", [2, 4])
-def test_short_passes_run_split_experts_whole(tmp_path, world: int) -> None:
+@pytest.mark.parametrize("gather_once", [False, True])
+def test_short_passes_run_split_experts_whole(tmp_path, world: int, gather_once: bool) -> None:
     """With split experts and expert_split_min, a pass shorter than it runs only each rank's
-    primary slots, each expert on all its tokens. Both give one rank's layer, over ranks whose rows are gathered and reduce-scattered."""
+    primary slots, each expert on all its tokens; with moe_gather_once the pre-feed-forward norms
+    sit in the gate/up rows and one normed copy is gathered. Both give one
+    rank's layer, over ranks whose rows are gathered and reduce-scattered."""
     from strands_decider.backends.neuron_model import MOE_NAMES, Rank, _ffn_moe
 
     _tiny_checkpoint(tmp_path, moe=True)
@@ -266,8 +269,13 @@ def test_short_passes_run_split_experts_whole(tmp_path, world: int) -> None:
     one = Rank(str(tmp_path), 1, 0, opts)
     t = 4 * world  # whole below 2 * t tokens
     split = {**opts, "expert_load": load, "expert_split": 1, "expert_split_min": 2 * t}
+    split["moe_gather_once"] = gather_once
     ranks = [Rank(str(tmp_path), world, r, split) for r in range(world)]
-    assert ranks[0]._moe_kw() == {"primary": 8 // world, "split_min": 2 * t}
+    assert ranks[0]._moe_kw() == {
+        "gather_once": gather_once,
+        "primary": 8 // world,
+        "split_min": 2 * t,
+    }
     h = torch.randn(3 * t, 64, generator=torch.Generator().manual_seed(6))
 
     def run(rank, i, rows, reduce, gather):
@@ -309,6 +317,73 @@ def test_short_passes_run_split_experts_whole(tmp_path, world: int) -> None:
                 want = run(one, i, h[:n], lambda y: y, None)
             got = layer(i, h[:n])
             np.testing.assert_allclose(got.numpy(), want.numpy(), rtol=1e-4, atol=1e-4)
+
+
+def test_gather_once_gives_the_same_decoder(tmp_path) -> None:
+    """With moe_gather_once (the pre-feed-forward norms folded into the gate/up rows), a whole
+    joint pass gives the rows it gives without."""
+    from strands_decider.backends.neuron import pack_joint
+    from strands_decider.backends.neuron_model import Rank
+
+    _tiny_checkpoint(tmp_path, moe=True)
+    rng = np.random.default_rng(8)
+    state = [int(x) for x in rng.integers(1, 512, 23)]
+    b = pack_joint(state, [[int(x) for x in rng.integers(1, 512, n)] for n in (5, 1, 9)], pad_id=0)
+    opts = {"device": "cpu", "dtype": "float32", "compile": False, "max_positions": 1024}
+    with torch.no_grad():
+        want = Rank(str(tmp_path), 1, 0, opts).forward(b)[0]
+        got = Rank(str(tmp_path), 1, 0, {**opts, "moe_gather_once": True}).forward(b)[0]
+    np.testing.assert_allclose(got, want, rtol=1e-4, atol=1e-4)
+
+
+def test_gather_once_in_bf16_gathers_one_normed_copy() -> None:
+    """In bf16, with the pre-feed-forward norms folded into the gate/up rows, the layer gathers
+    one normed copy of the rows [T, D] and the routes (float32) instead of two copies [T, 2D],
+    and gives the same layer up to the folded weights' rounding."""
+    from strands_decider.backends.neuron_model import MOE_NAMES, _ffn_moe
+
+    g = torch.Generator().manual_seed(7)
+    d, e, inter, k, t = 64, 8, 24, 2, 32
+    seen: list = []
+
+    def gather(x):
+        seen.append(x)
+        return x
+
+    ln = 1.0 + 0.3 * torch.randn(d, generator=g)
+    w = {
+        "r_proj": torch.randn(d, e, generator=g),
+        "r_scale": torch.ones(d),
+        "r_pes": 1.0 + 0.3 * torch.rand(e, generator=g),
+        "e_gu": torch.randn(d, e, 2 * inter, generator=g) * 0.1,
+        "e_down": torch.randn(e, inter, d, generator=g) * 0.1,
+        "ln_post_ff_1": torch.ones(d),
+        "ln_post_ff_2": torch.ones(d),
+        "ln_pre_ff_2": ln,
+        "e_ids": torch.arange(e, dtype=torch.float32),
+    }
+    h = torch.randn(t, d, generator=g)
+    w_gu, w_down = torch.randn(d, 2 * inter, generator=g) * 0.1, torch.randn(inter, d) * 0.1
+    args = (h, w_gu, w_down, ln, torch.ones(d))
+    bf = {k: v.to(torch.bfloat16) for k, v in w.items() if k != "e_ids"}
+    bf["e_ids"] = w["e_ids"]
+    fold = {**bf, "e_gu": (w["e_gu"] * ln[:, None, None]).to(torch.bfloat16)}
+    gu = (w_gu * ln[:, None]).to(torch.bfloat16)
+
+    def call(ws, gu_, once):
+        a = (args[0].to(torch.bfloat16), gu_, w_down.to(torch.bfloat16), *args[3:])
+        moe = tuple(ws[k] for k in MOE_NAMES)
+        return _ffn_moe(*a, moe, 1e-6, lambda x: x, gather, k, gather_once=once).float()
+
+    with torch.no_grad():
+        ref = call(bf, w_gu.to(torch.bfloat16), False)
+        got = call(fold, gu, True)
+    (x2, r2), (x1, r1) = seen[:2], seen[2:]
+    assert x2.shape == (t, 2 * d) and x1.shape == (t, d) and x1.dtype == torch.bfloat16
+    torch.testing.assert_close(r1, r2, rtol=0, atol=0)
+    assert r1.dtype == torch.float32 and r1.shape == (t, 2 * k)
+    # the same layer up to bf16 rounding of the folded weights
+    assert (got - ref).abs().max() < 0.05 * ref.abs().max()
 
 
 def test_expert_placement_balances_and_checks_its_input() -> None:
