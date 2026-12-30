@@ -93,6 +93,9 @@ def mmap_threshold(value: int | str) -> int:
 # STRANDS_NEURON_MOE_ROUTED says (STRANDS_NEURON_MOE_ROUTED_MAX_WORLD); 0: no such limit. Since the
 # routed kernel pipelines its chunks, it wins at 64 ranks too from 1,024 tokens (docs/inference.md).
 ROUTED_MAX_WORLD = 0
+# Split experts (STRANDS_NEURON_EXPERT_SPLIT) on passes from this many tokens; shorter passes run
+# each expert whole (1 x 64: the split's extra slots cost more than the balance gains there).
+EXPERT_SPLIT_MIN = 2048
 CC_FLAGS = "--tensorizer-options='--enable-ccop-compute-overlap --cc-pipeline-tiling-factor=2'"
 
 
@@ -1467,6 +1470,11 @@ def load_backend(
         # its load, and only splitting it evens the ranks out.
         if v := os.environ.get("STRANDS_NEURON_EXPERT_SPLIT"):
             opts["expert_split"] = int(v)
+        # ...on passes of at least this many tokens; shorter ones run each expert whole on the
+        # rank holding its first part (neuron_model.expert_slots); 0: every pass split.
+        opts["expert_split_min"] = int(
+            os.environ.get("STRANDS_NEURON_EXPERT_SPLIT_MIN", EXPERT_SPLIT_MIN)
+        )
     # STRANDS_NEURON_PORT (the old process-group port) is ignored: the ranks meet through a file.
     if v := os.environ.get("STRANDS_NEURON_VISION"):
         opts["vision"] = v == "1"

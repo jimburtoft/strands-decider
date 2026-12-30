@@ -247,6 +247,68 @@ def test_split_experts_give_the_same_layer(tmp_path, world: int) -> None:
                 ffn(r, i, lambda x, o=others: o.append(x) or x)
             got = ffn(ranks[0], i, lambda x, o=others: x + sum(o))
             np.testing.assert_allclose(got.numpy(), want.numpy(), rtol=1e-5, atol=1e-5)
+    # Each rank's first 8 / world slots hold part 0 of distinct experts, every expert once.
+    for lay in slots:
+        prim = [g[: 8 // world] for g in lay]
+        assert all(j == 0 for g in prim for _, j, _ in g)
+        assert sorted(e for g in prim for e, _, _ in g) == list(range(8))
+
+
+@pytest.mark.parametrize("world", [2, 4])
+def test_short_passes_run_split_experts_whole(tmp_path, world: int) -> None:
+    """With split experts and expert_split_min, a pass shorter than it runs only each rank's
+    primary slots, each expert on all its tokens. Both give one rank's layer, over ranks whose rows are gathered and reduce-scattered."""
+    from strands_decider.backends.neuron_model import MOE_NAMES, Rank, _ffn_moe
+
+    _tiny_checkpoint(tmp_path, moe=True)
+    load = [[30, 1, 1, 1, 1, 1, 1, 9]] * 6
+    opts = {"device": "cpu", "dtype": "float32", "compile": False, "max_positions": 64}
+    one = Rank(str(tmp_path), 1, 0, opts)
+    t = 4 * world  # whole below 2 * t tokens
+    split = {**opts, "expert_load": load, "expert_split": 1, "expert_split_min": 2 * t}
+    ranks = [Rank(str(tmp_path), world, r, split) for r in range(world)]
+    assert ranks[0]._moe_kw() == {"primary": 8 // world, "split_min": 2 * t}
+    h = torch.randn(3 * t, 64, generator=torch.Generator().manual_seed(6))
+
+    def run(rank, i, rows, reduce, gather):
+        w = rank.layers[i]
+        return _ffn_moe(
+            rows,
+            w["w_gu"],
+            w["w_down"],
+            w["ln_pre_ff"],
+            w["ln_post_ff"],
+            tuple(w[k] for k in MOE_NAMES),
+            one.eps,
+            reduce,
+            gather,
+            one.top_k,
+            **(rank._moe_kw() or {}),
+        )
+
+    import threading
+
+    def layer(i: int, x) -> Any:
+        group, out = _Group(list(range(world))), {}
+
+        def go(r: int) -> None:
+            sl = x[r * len(x) // world : (r + 1) * len(x) // world]
+            with torch.no_grad():
+                out[r] = run(ranks[r], i, sl, group.scatter(r), group.gather(r))
+
+        ts = [threading.Thread(target=go, args=(r,)) for r in range(world)]
+        for th in ts:
+            th.start()
+        for th in ts:
+            th.join()
+        return torch.cat([out[r] for r in range(world)])
+
+    for n in (t, 3 * t):  # whole, then split
+        for i in range(len(one.layers)):
+            with torch.no_grad():
+                want = run(one, i, h[:n], lambda y: y, None)
+            got = layer(i, h[:n])
+            np.testing.assert_allclose(got.numpy(), want.numpy(), rtol=1e-4, atol=1e-4)
 
 
 def test_expert_placement_balances_and_checks_its_input() -> None:

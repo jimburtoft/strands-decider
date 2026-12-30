@@ -77,9 +77,12 @@ def _build_kernel(
         the unused slots of its last chunk and in one more chunk of padding (they gather row
         T - 1, weigh 0, and add to partial row T + slot, unique in the chunk); nch [1, EL] int32:
         chunks per expert; aff [(T+P)*EL, 1] float32: token t's weight for expert e at t*EL + e
-        (0 for t >= T); wgu [D, EL, 2I] (gate | up), wd [EL, I, D]: the model's layout. Returns
+        (0 for t >= T); wgu [D, EL', 2I] (gate | up), wd [EL', I, D] (EL' >= EL): the model's layout,
+        of which the first EL slots run. Returns
         [T, D] bf16."""
-        _, EL, I2 = wgu.shape
+        # the first EL (idx's) of wgu's slots: a rank may hold more than a pass runs
+        _, EL_W, I2 = wgu.shape
+        EL = idx.shape[0]
         inter = I2 // 2
         H = inter // ncores
         NCHX = idx.shape[
@@ -95,7 +98,7 @@ def _build_kernel(
         base = core * TP
         ident = nl.shared_identity_matrix(P, dtype=bf16)
         idx2 = idx.reshape((EL * NCHX, P))
-        row = EL * I2  # rows of wgu are EL * 2I apart
+        row = EL_W * I2  # rows of wgu are EL_W * 2I apart
         dge = {"dge_mode": nisa.dge_mode.hwdge} if hwdge_weights else {}
 
         # SBUF, allocated once: a function with a dynamic loop gets no automatic address rotation,
@@ -327,8 +330,9 @@ def _kernels() -> tuple[Any, Any]:
 
 def routed_experts(x: Any, comb: Any, e_gu: Any, e_down: Any) -> Any:
     """x [T, D] (bf16), comb [T, EL] float32 routing weights (0 where the expert isn't in the
-    token's top k), e_gu [D, EL, 2I], e_down [EL, I, D]: sum_e comb[:, e] * expert_e(x) as bf16
-    [T, D], computing each expert on its routed tokens only."""
+    token's top k), e_gu [D, EL', 2I], e_down [EL', I, D] (EL' >= EL: the first EL slots run):
+    sum_e comb[:, e] * expert_e(x) as bf16 [T, D], computing each expert on its routed tokens
+    only."""
     import torch
 
     fnz, experts = _kernels()

@@ -250,6 +250,7 @@ def decoder_layer(
     nki_joint: bool = False,
     q_split: int = 1,
     row_collectives: tuple[Any, Any, Any] | None = None,
+    moe_kw: dict[str, Any] | None = None,
 ) -> Any:
     """One Gemma4TextDecoderLayer over a packed prompt h [T, D] (T = state bucket + question
     bucket), on one rank's heads and MLP columns, the projection weights stored [in, out];
@@ -261,7 +262,8 @@ def decoder_layer(
     an all-gather and a reduce-scatter over the ranks of the row block (one per head) and an
     all-gather over the ranks of this rank's head (one per block, in block order): the normed
     input is gathered over the block, the keys and values over the head, and o_proj is
-    reduce-scattered over the block back to the rank's token slice.
+    reduce-scattered over the block back to the rank's token slice. `moe_kw`: _ffn_moe's
+    primary / split_min.
     With `gather` (sequence parallelism), h is this rank's slice of the tokens [T / ranks, D],
     `gather` all-gathers the normed input before each projection, and `reduce` is a
     reduce-scatter back to the slice: the norms and residual adds run on 1/ranks of the tokens.
@@ -379,6 +381,7 @@ def decoder_layer(
             top_k,
             moe_routed_min,
             o_reduce,
+            moe_kw,
         )
         return (h, k, v) if return_kv else h
     state_bias = torch.where(state_valid, zero, neg)[None, :]  # [1, Sb]
@@ -452,6 +455,8 @@ def decoder_layer(
         moe_w,
         top_k,
         moe_routed_min,
+        None,
+        moe_kw,
     )
     return (h, k, v) if return_kv else h
 
@@ -484,6 +489,7 @@ def _mlp_half(
     top_k: int = 0,
     moe_routed_min: int = 0,
     o_reduce: Any = None,
+    moe_kw: dict[str, Any] | None = None,
 ) -> Any:
     """The rest of the layer after attention: o_proj, the residual, the MLP (with the experts
     beside it when the layer has them), the per-layer input (when `ple` holds its weights and
@@ -505,6 +511,7 @@ def _mlp_half(
             gather,
             top_k,
             moe_routed_min,
+            **(moe_kw or {}),
         )
         return h * scalar
     x = _rms(h, ln_pre_ff, eps)
@@ -551,6 +558,8 @@ def _ffn_moe(
     gather: Any,
     top_k: int,
     routed_min: int = 0,
+    primary: int = 0,
+    split_min: int = 0,
 ) -> Any:
     """Gemma 4's feed-forward with a mixture of experts (enable_moe_block), as
     Gemma4TextDecoderLayer runs it: the dense MLP on pre_feedforward_layernorm(h) and, beside it,
@@ -565,7 +574,9 @@ def _ffn_moe(
     and one down projection, e_down [n, I, D], that sums them. From `routed_min` tokens (on a
     NeuronCore), each local expert runs on its routed tokens only instead (neuron_moe_nki): the
     same sum without the rows whose weight is 0. One reduce(-scatter) sums both branches' outputs
-    over the ranks."""
+    over the ranks. With split experts
+    (e_ids [3, n]), passes of fewer than `split_min` tokens run the first `primary` slots only,
+    each on all its expert's tokens."""
     import torch
 
     (r_proj, r_scale, r_pes, e_gu, e_down, ln_post_ff_1, ln_post_ff_2, ln_pre_ff_2, e_ids) = moe_w
@@ -581,34 +592,51 @@ def _ffn_moe(
     # Expert ids in float32 are exact; e_ids (this rank's experts) is a tensor, not a constant,
     # so every rank runs the same compiled graph.
     route = torch.cat([top_w, top_i.to(torch.float32)], dim=-1)
+    k = top_k
     x = torch.cat([_rms(h, ln_pre_ff, eps), _rms(h, ln_pre_ff_2, eps)], dim=-1)
     if gather is not None:
         x, route = gather(x), gather(route)
-    k = route.shape[1] // 2
-    if e_ids.dim() == 2:
+    x1, x2 = x[:, :d], x[:, d:]
+    r_w, r_i = route[:, :k], route[:, k:]
+    t = x2.shape[0]
+    n = e_gu.shape[1]
+    # Split experts ([3, n] slots, expert_slots) on a pass shorter than split_min: each rank's
+    # first `primary` slots hold part 0 of distinct experts, every expert once over the ranks,
+    # so these run whole (on all their tokens) and the other parts' slots are skipped.
+    whole = e_ids.dim() == 2 and 0 < primary < n and t < split_min
+    w_e_gu, w_e_down = e_gu, e_down
+    if whole:
+        n = primary
+        hit = (r_i[:, :, None] == e_ids[0][None, None, :primary]).to(torch.float32)
+        comb = (hit * r_w[:, :, None]).sum(1)  # [T, primary slots]
+        e_gu, e_down = e_gu[:, :primary], e_down[:primary]
+    elif e_ids.dim() == 2:
         # [3, n]: each slot's expert, part and number of parts (expert_slots): a part takes the
         # tokens whose index % parts is its part
-        t_ix = torch.arange(x.shape[0], device=h.device, dtype=torch.float32)[:, None]
+        t_ix = torch.arange(t, device=h.device, dtype=torch.float32)[:, None]
         mine = (torch.remainder(t_ix, e_ids[2][None, :]) == e_ids[1][None, :]).to(torch.float32)
-        hit = (route[:, k:, None] == e_ids[0][None, None, :]).to(torch.float32)
-        comb = (hit * route[:, :k, None]).sum(1) * mine  # [T, local slots]
+        hit = (r_i[:, :, None] == e_ids[0][None, None, :]).to(torch.float32)
+        comb = (hit * r_w[:, :, None]).sum(1) * mine  # [T, local slots]
     else:
-        hit = (route[:, k:, None] == e_ids[None, None, :]).to(torch.float32)
-        comb = (hit * route[:, :k, None]).sum(1)  # [T, local experts]
-    x1, x2 = x[:, :d], x[:, d:]
+        hit = (r_i[:, :, None] == e_ids[None, None, :]).to(torch.float32)
+        comb = (hit * r_w[:, :, None]).sum(1)  # [T, local experts]
 
     gu = torch.matmul(x1, w_gu)
     inter = gu.shape[-1] // 2
     m1 = torch.matmul(
         torch.nn.functional.gelu(gu[:, :inter], approximate="tanh") * gu[:, inter:], w_down
     )
-    t, n, i2 = x2.shape[0], e_gu.shape[1], e_gu.shape[2]
+    i2 = e_gu.shape[2]
     if routed_min and t >= routed_min:
         from .neuron_moe_nki import routed_experts
 
-        y = routed_experts(x2, comb, e_gu, e_down).to(h.dtype)
+        # with `whole`, the kernel runs the first `primary` slots of the whole weights (comb's)
+        y = routed_experts(x2, comb, w_e_gu, w_e_down).to(h.dtype)
     else:
-        g = torch.matmul(x2, e_gu.reshape(d, n * i2)).reshape(t, n, i2)
+        if whole:  # the primary slots, read in place (no copy of a slice of e_gu)
+            g = torch.einsum("td,dni->tni", x2, e_gu)
+        else:
+            g = torch.matmul(x2, e_gu.reshape(d, n * i2)).reshape(t, n, i2)
         a = torch.nn.functional.gelu(g[..., : i2 // 2], approximate="tanh") * g[..., i2 // 2 :]
         a = (a * comb[:, :, None]).to(h.dtype).reshape(t, n * i2 // 2)
         y = torch.matmul(a, e_down.reshape(n * i2 // 2, d))
@@ -999,11 +1027,14 @@ def expert_slots(
     load: Any, layers: int, experts: int, world: int, extra: int
 ) -> list[list[list[tuple[int, int, int]]]]:
     """Like expert_placement, with `extra` more expert slots per rank, each holding one part of a
-    busy expert: [layer][rank] -> (expert, part, parts), sorted. An expert in `parts` parts runs
-    part j on tokens t with t % parts == j, each part on another rank. The parts go to the
-    experts with the most load per part, then all parts, heaviest first, to the least-loaded rank
-    that has room and none of that expert yet. Every token still reaches each of its experts
-    once, so the sum is the same up to the order of its terms."""
+    busy expert: [layer][rank] -> (expert, part, parts). An expert in `parts` parts runs part j
+    on tokens t with t % parts == j. The parts go to the experts with the most load per part.
+    A rank's first experts / world slots (its primaries, sorted) hold part 0 of distinct experts,
+    every expert once over the ranks, placed heaviest part first on the least-loaded rank; then
+    its `extra` slots (sorted) take the other parts the same way, on a rank without that expert
+    where one has room. Every token still reaches each of its experts once, so the sum is the
+    same up to the order of its terms; and the primaries alone, each on all its expert's tokens,
+    give the same sum too (_ffn_moe's short passes)."""
     n = experts // world + extra
     if load is None or extra < 1:
         base = expert_placement(load, layers, experts, world)
@@ -1020,24 +1051,25 @@ def expert_slots(
                 key=lambda e: (w[e] / parts[e], -e),
             )
             parts[e] += 1
+        n0 = experts // world
+        total = [0.0] * world
+        prim: list[list[tuple[int, int, int]]] = [[] for _ in range(world)]
+        ext: list[list[tuple[int, int, int]]] = [[] for _ in range(world)]
+        for e in sorted(range(experts), key=lambda e: (-w[e] / parts[e], e)):
+            r = min((r for r in range(world) if len(prim[r]) < n0), key=lambda r: (total[r], r))
+            prim[r].append((e, 0, parts[e]))
+            total[r] += w[e] / parts[e]
         items = sorted(
-            ((e, j) for e in range(experts) for j in range(parts[e])),
+            ((e, j) for e in range(experts) for j in range(1, parts[e])),
             key=lambda it: (-w[it[0]] / parts[it[0]], it[0], it[1]),
         )
-        total = [0.0] * world
-        groups: list[list[tuple[int, int, int]]] = [[] for _ in range(world)]
         for e, j in items:
-            r = min(
-                (
-                    r
-                    for r in range(world)
-                    if len(groups[r]) < n and all(x[0] != e for x in groups[r])
-                ),
-                key=lambda r: (total[r], r),
-            )
-            groups[r].append((e, j, parts[e]))
+            room = [r for r in range(world) if len(ext[r]) < extra]
+            free = [r for r in room if all(x[0] != e for x in prim[r] + ext[r])]
+            r = min(free or room, key=lambda r: (total[r], r))
+            ext[r].append((e, j, parts[e]))
             total[r] += w[e] / parts[e]
-        out.append([sorted(g) for g in groups])
+        out.append([sorted(prim[r]) + sorted(ext[r]) for r in range(world)])
     if len(out) != layers:
         raise ValueError(f"the expert load has {len(out)} layers, the model {layers}")
     return out
@@ -1202,6 +1234,10 @@ class Rank:
                 f"{text.num_experts // world + self.expert_split} expert slots per rank don't split"
                 f" over {_lnc()} physical cores: STRANDS_NEURON_EXPERT_SPLIT must keep them even"
             )
+        # Split experts on passes of fewer than expert_split_min tokens: only each rank's primary
+        # slots, each on all its expert's tokens (_ffn_moe; the parts' slots cost more there
+        # than the balance gains).
+        self.expert_split_min = int(opts.get("expert_split_min", 0)) if self.expert_split else 0
         if self.top_k:
             if text.num_experts % world:
                 raise ValueError(f"{text.num_experts} experts don't split over {world} ranks")
@@ -1425,6 +1461,7 @@ class Rank:
                 nki_state=self.nki_state and sb > 0,
                 top_k=self.top_k,
                 moe_routed_min=self.moe_routed_min,
+                moe_kw=self._moe_kw(),
                 n_ple=len(types) if self.ple_dim else 0,
                 return_kv=shared,
                 mlp_kernel=self.mlp_kernel and sb + _pb >= self.mlp_kernel_min,
@@ -1444,6 +1481,7 @@ class Rank:
                 nki_state=self.nki_state and sb > 0,
                 top_k=self.top_k,
                 moe_routed_min=self.moe_routed_min,
+                moe_kw=self._moe_kw(),
                 return_kv=shared,
                 mlp_kernel=self.mlp_kernel and sb + _pb >= self.mlp_kernel_min,
                 nki_joint=self.nki_joint and sb + _pb >= self.nki_joint_min,
@@ -1453,6 +1491,13 @@ class Rank:
             f = torch.compile(f, backend="neuron", fullgraph=True, dynamic=False)
         self._fns[key] = f
         return f
+
+    def _moe_kw(self) -> dict[str, Any] | None:
+        """decoder_layer's moe_kw (_ffn_moe's primary / split_min), or None without split
+        experts' short passes (the graphs of before)."""
+        if not self.expert_split_min:
+            return None
+        return {"primary": self.text.num_experts // self.world, "split_min": self.expert_split_min}
 
     def _row_split(self, sb: int, pb: int) -> dict[str, Any]:
         """decoder_layer's q_split / row_collectives for a bucket: the joint pass's torch

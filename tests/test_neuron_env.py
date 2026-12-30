@@ -541,6 +541,34 @@ def test_packing_is_off_by_default_for_unmeasured_checkpoints(monkeypatch) -> No
 
 
 @pytest.mark.parametrize(
+    ("measured", "env", "want"),
+    [
+        (True, {"STRANDS_NEURON_EXPERT_LOAD": "L"}, {"expert_split_min": 2048}),
+        (
+            True,
+            {"STRANDS_NEURON_EXPERT_LOAD": "L", "STRANDS_NEURON_EXPERT_SPLIT_MIN": "0"},
+            {"expert_split_min": 0},
+        ),
+    ],
+)
+def test_moe_variables_reach_the_backend(tmp_path, monkeypatch, measured, env, want) -> None:
+    """Split experts run whole below 2,048 tokens by default; the variable wins."""
+    monkeypatch.setattr(neuron, "NeuronBackend", _Stub)
+    monkeypatch.setattr(neuron, "measured_default", lambda path, feature: measured)
+    monkeypatch.setattr(neuron, "read_expert_load", lambda path: [[1.0]])
+    monkeypatch.setenv("STRANDS_NEURON_TP", "2")
+    for k in (
+        "STRANDS_NEURON_EXPERT_LOAD",
+        "STRANDS_NEURON_EXPERT_SPLIT_MIN",
+    ):
+        monkeypatch.delenv(k, raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    opts = neuron.load_backend("unused", compile=False).opts
+    assert {k: opts[k] for k in want} == want
+
+
+@pytest.mark.parametrize(
     ("base", "env", "want"),
     [
         ("google/gemma-4-31B-it", {}, 2048),
