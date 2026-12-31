@@ -149,10 +149,15 @@ def test_kernel_matches_reference_on_a_neuroncore(joint: bool, d: int, ql: int, 
 
 
 @pytest.mark.neuron
+@pytest.mark.parametrize("state_keys", [0, 2048])
 @pytest.mark.parametrize(("d", "ql", "kvl"), [(256, 4, 2), (512, 2, 1), (256, 1, 1)])
-def test_kernel_matches_reference_on_packed_requests(d: int, ql: int, kvl: int) -> None:
+def test_kernel_matches_reference_on_packed_requests(
+    d: int, ql: int, kvl: int, state_keys: int
+) -> None:
     """Three requests in one pass (neuron.pack_many): attention_cte bounded to each row's own
-    state, then the merge kernel, against the numpy reference on a NeuronCore."""
+    state, then the merge kernel, against the numpy reference on a NeuronCore. With state_keys,
+    the states come first (states_first) and attention_cte runs over the first state_keys keys
+    only (neuron_model.Rank's nki_state_keys)."""
     from neuron_support import NEURON
 
     if not NEURON:
@@ -172,7 +177,7 @@ def test_kernel_matches_reference_on_packed_requests(d: int, ql: int, kvl: int) 
         (list(rng.integers(10, 999, s)), [list(rng.integers(10, 999, n)) for n in qs])
         for s, qs in ((700, (5, 140)), (20, (600,)), (900, (1, 1, 30)))
     ]
-    b = pack_many(reqs, pad_id=0)
+    b = pack_many(reqs, pad_id=0, states_first=state_keys > 0)
     rows, tiles, s = batch_tables(b["qid"], 0, b["state_valid"], lnc() if ql % lnc() else 1)
     t = len(b["qid"])
     g = torch.Generator().manual_seed(2)
@@ -182,7 +187,7 @@ def test_kernel_matches_reference_on_packed_requests(d: int, ql: int, kvl: int) 
     want = reference(q.float().numpy(), k.float().numpy(), v.float().numpy(), rows)
 
     def f(q, k, v, rows, tiles, s):
-        return strands_attention(q, k, v, rows, tiles, s)
+        return strands_attention(q, k, v, rows, tiles, s, state_keys=state_keys)
 
     dev = torch.device("neuron", 0)
     fc = torch.compile(f, backend="neuron", fullgraph=True, dynamic=False)

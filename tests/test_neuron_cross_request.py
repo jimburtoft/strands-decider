@@ -112,6 +112,57 @@ def test_tables_bound_each_row_to_its_own_state() -> None:
             assert lo * KT <= q[:, 2].min() and hi * KT >= q[:, 3].max()
 
 
+def test_states_first_keeps_each_questions_keys() -> None:
+    """pack_many(states_first=True) puts every request's state before every request's questions:
+    each question still sees its own request's state and itself (the same tokens at the same
+    positions), the states are the pass's first tokens, and one request packs as before."""
+    reqs = _requests()
+    a, b = pack_many(reqs, pad_id=0), pack_many(reqs, pad_id=0, states_first=True)
+    s = sum(len(x) for x, _ in reqs)
+    assert (b["qid"][:s] <= STATE).all() and not (b["qid"][s:] <= STATE).any()
+
+    def keys(bt: dict) -> list[list[tuple[int, int]]]:
+        allowed = _joint_allowed(bt)
+        return [
+            sorted(
+                zip(
+                    bt["ids"][allowed[r]].tolist(),
+                    bt["positions"][allowed[r]].tolist(),
+                    strict=True,
+                )
+            )
+            for r in bt["rows"][: int(bt["questions"])]
+        ]
+
+    assert keys(a) == keys(b)
+    for k in ("ids", "positions", "qid"):
+        np.testing.assert_array_equal(np.sort(a[k]), np.sort(b[k]), err_msg=k)
+    one = pack_many(reqs[:1], pad_id=0, states_first=True)
+    np.testing.assert_array_equal(one["ids"], pack_many(reqs[:1], pad_id=0)["ids"])
+
+
+def test_state_keys_take_the_smallest_step_that_holds_the_states() -> None:
+    """Rank._state_cap: with a ladder (opts nki_state_keys), a joint pass with NKI joint
+    attention bounds attention_cte to the smallest step that holds every state token and is below
+    the pass's own key tiles; otherwise (no ladder, the split pass, below the kernel's threshold,
+    or no step fits) all of its keys (0)."""
+    from strands_decider.backends.neuron_model import Rank
+
+    r = Rank.__new__(Rank)
+    r.state_keys, r.nki_joint, r.nki_joint_min = (512, 1024, 2048, 4096), True, 2048
+    qid = np.full(3840, 0, dtype=np.int32)
+    qid[:43] = STATE
+    assert r._state_cap(0, 3840, qid) == 512
+    qid[:900] = STATE - 1
+    assert r._state_cap(0, 3840, qid) == 1024
+    qid[:3700] = STATE
+    assert r._state_cap(0, 3840, qid) == 0  # no step below the pass's 4,096 keys holds 3,700
+    assert r._state_cap(1024, 3840, qid) == 0  # the split pass
+    assert r._state_cap(0, 1920, qid[:1920]) == 0  # below the kernel's threshold
+    r.state_keys = ()
+    assert r._state_cap(0, 3840, qid) == 0
+
+
 def test_unpacked_tables_are_unchanged() -> None:
     """One request: the same tables as before cross-request packing (rows (0, S, qs, qe))."""
     from strands_decider.backends.neuron_attn_nki import batch_tables
@@ -126,10 +177,12 @@ def test_unpacked_tables_are_unchanged() -> None:
 torch = pytest.importorskip("torch")
 
 
+@pytest.mark.parametrize("states_first", [False, True])
 @pytest.mark.parametrize("moe", [True, False])
-def test_packed_rows_equal_each_requests_own_pass(tmp_path, moe: bool) -> None:
-    """The decoder on the CPU in float32: three requests in one packed pass give each question
-    the row its request's own pass gives it, and the row transformers gives its own prompt."""
+def test_packed_rows_equal_each_requests_own_pass(tmp_path, moe: bool, states_first: bool) -> None:
+    """The decoder on the CPU in float32: three requests in one packed pass (their states first,
+    or each request's state before its questions) give each question the row its request's own
+    pass gives it, and the row transformers gives its own prompt."""
     pytest.importorskip("transformers")
     from test_neuron_moe import _reference_rows, _tiny_checkpoint
 
@@ -147,7 +200,7 @@ def test_packed_rows_equal_each_requests_own_pass(tmp_path, moe: bool) -> None:
     opts = {"device": "cpu", "dtype": "float32", "compile": False, "max_positions": 1024}
     with torch.no_grad():
         rank = Rank(str(tmp_path), 1, 0, opts)
-        packed, _ = rank.forward(pack_many(reqs, pad_id=0))
+        packed, _ = rank.forward(pack_many(reqs, pad_id=0, states_first=states_first))
         off = 0
         for state, qs in reqs:
             alone, _ = rank.forward(pack_joint(state, qs, pad_id=0))
@@ -228,6 +281,7 @@ class _FakeBackend:
         b.pack_stats = {"passes": 0, "requests": 0, "max_requests": 0}
         b._lock, b._req, b._timings = threading.Lock(), 0, threading.local()
         b.applies_readout, b.image_processor = False, None
+        b.state_keys = opts.get("state_keys", ())
         b.calls = []
 
         def run(batch):

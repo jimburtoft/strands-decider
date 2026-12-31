@@ -248,6 +248,7 @@ def decoder_layer(
     return_kv: bool = False,
     mlp_kernel: bool = False,
     nki_joint: bool = False,
+    state_keys: int = 0,
     q_split: int = 1,
     row_collectives: tuple[Any, Any, Any] | None = None,
     moe_kw: dict[str, Any] | None = None,
@@ -271,7 +272,8 @@ def decoder_layer(
     with Gemma 4's per-layer-input block. With `return_kv` it also returns its keys and values
     [kv, T, hd], for the KV-shared layers. With `nki_joint`, the question rows' attention (every
     row's, in the joint pass) runs in neuron_attn_nki under the tables attn_rows / attn_tiles /
-    attn_state of batch_tables.
+    attn_state of batch_tables; in the joint pass, `state_keys` > 0 bounds attention_cte to the
+    first state_keys keys (every request's state lies there: neuron.pack_many's states_first).
     In the joint pass, state_valid is each token's request [T] (neuron.pack_many: several
     requests in one pass; request r's state tokens have qid STATE - r), and a token sees its own
     request's state only; one request is the case where every token's is STATE. In the split
@@ -341,7 +343,9 @@ def decoder_layer(
         # The same attention in one NKI pass that skips the masked key tiles (neuron_attn_nki).
         from .neuron_attn_nki import strands_attention
 
-        attn = strands_attention(q_rows, k_rows, v_rows, attn_rows, attn_tiles, attn_state)
+        attn = strands_attention(
+            q_rows, k_rows, v_rows, attn_rows, attn_tiles, attn_state, state_keys=state_keys
+        )
     elif sb == 0:
         # Joint packing: one bucket of T tokens, the state first (qid STATE), then each
         # question (qid i), then padding (-1). A token sees the state's tokens; a question's
@@ -1216,6 +1220,10 @@ class Rank:
             self.nki_joint, _lnc(), self.nki_tiles, opts
         )
         self.nki_passes = 0  # passes that took the NKI joint path (stats(), for the tests)
+        # ...and in the joint pass, attention_cte over the first of these many keys that holds
+        # the states (opts nki_state_keys, neuron.NKI_STATE_KEYS; _state_cap), not all of the
+        # pass's keys.
+        self.state_keys = tuple(sorted(int(c) for c in opts.get("nki_state_keys", ())))
         if self.nki_joint:
             from .neuron_attn_nki import _kernel
 
@@ -1469,7 +1477,8 @@ class Rank:
                 reduce=self.allreduce,
             )
         elif kind == "block":
-            _, types, sb, _pb = key
+            _, types, sb, _pb, *cap = key
+            kcap = cap[0] if cap else 0
             f = functools.partial(
                 decoder_block,
                 shapes=tuple(self.shapes[t] for t in types),
@@ -1487,10 +1496,12 @@ class Rank:
                 return_kv=shared,
                 mlp_kernel=self.mlp_kernel and sb + _pb >= self.mlp_kernel_min,
                 nki_joint=self.nki_joint and sb + _pb >= self.nki_joint_min,
+                state_keys=kcap,
                 **self._row_split(sb, _pb),
             )
         else:
-            _, lt, sb, _pb = key
+            _, lt, sb, _pb, *cap = key
+            kcap = cap[0] if cap else 0
             f = functools.partial(
                 decoder_layer,
                 shape=self.shapes[lt],
@@ -1506,6 +1517,7 @@ class Rank:
                 return_kv=shared,
                 mlp_kernel=self.mlp_kernel and sb + _pb >= self.mlp_kernel_min,
                 nki_joint=self.nki_joint and sb + _pb >= self.nki_joint_min,
+                state_keys=kcap,
                 **self._row_split(sb, _pb),
             )
         if self.compiled and self.on_neuron:
@@ -1523,6 +1535,19 @@ class Rank:
             kw["primary"] = self.text.num_experts // self.world
             kw["split_min"] = self.expert_split_min
         return kw
+
+    def _state_cap(self, sb: int, pb: int, qid: np.ndarray) -> int:
+        """The keys attention_cte runs over in a joint pass with NKI joint attention: the
+        smallest of opts nki_state_keys (a ladder of key counts) that holds every state token and
+        is below the bucket's own key tiles, else 0 (all of them). The states must come first in
+        the pass (neuron.pack_many's states_first), as the backend packs them with the ladder
+        set. Each step is its own graphs per bucket, one per layer: as blocks of layers, the
+        steps' code and DMA rings don't fit a core's device memory with every bucket loaded."""
+        if not self.state_keys or sb or not (self.nki_joint and pb >= self.nki_joint_min):
+            return 0
+        tk = -(-pb // 512) * 512
+        n = int(np.flatnonzero(np.asarray(qid) <= STATE)[-1]) + 1
+        return next((c for c in self.state_keys if n <= c < tk), 0)
 
     def _row_split(self, sb: int, pb: int) -> dict[str, Any]:
         """decoder_layer's q_split / row_collectives for a bucket: the joint pass's torch
@@ -1566,9 +1591,11 @@ class Rank:
             from .neuron_attn_nki import batch_tables
 
             tabs = batch_tables(batch["qid"], sb, batch["state_valid"], self.nki_tiles)
+            cap = self._state_cap(sb, pb, batch["qid"])
             a_rows, a_tiles, a_state = (torch.from_numpy(x).to(dev) for x in tabs)
             self.nki_passes += 1
         else:  # unused by the graphs: placeholders of fixed shape
+            cap = 0
             a_rows = a_tiles = a_state = state_valid
             if self._row_split(sb, pb):  # this rank's block of query rows
                 t = sb + pb
@@ -1577,6 +1604,7 @@ class Rank:
                     b = self.rank // (self.world // self.q_split)
                     self._row_ids[t] = torch.arange(b * n, (b + 1) * n, dtype=torch.int64).to(dev)
                 a_rows = self._row_ids[t]
+        kcap = (cap,) if cap else ()  # the graphs' key (and their attention_cte's keys)
         timings: dict[str, float] = {}
         n_layers, ns = len(self.layer_types), self.first_shared
         imgs: dict[str, Any] | None = batch.get("images")  # type: ignore[assignment]
@@ -1625,14 +1653,15 @@ class Rank:
             t: max(i for i in range(ns) if self.layer_types[i] == t) for t in set(self.layer_types)
         }
         stored: dict[str, tuple[Any, Any]] = {}
-        # Block graphs for the joint (short) buckets. The split (long) buckets keep one graph per
-        # layer: block graphs for every long bucket don't fit the device memory of one process.
-        if self.per_graph > 1 and sb == 0:
+        # Block graphs for the joint (short) buckets. The split (long) buckets and the state-key
+        # ladder's passes keep one graph per layer: block graphs for every long bucket, or for
+        # every step of the ladder, don't fit the device memory of one process.
+        if self.per_graph > 1 and sb == 0 and not kcap:
             for a in range(0, ns, self.per_graph):
                 types = tuple(self.layer_types[a : min(a + self.per_graph, ns)])
                 ws = [self.layers[i][k] for i in range(a, a + len(types)) for k in self.names]
                 out = self._timed(
-                    ("block", types, sb, pb),
+                    ("block", types, sb, pb, *kcap),
                     timings,
                     h,
                     cs,
@@ -1659,7 +1688,7 @@ class Rank:
                 w = self.layers[i]
                 c, s = (cf, sf) if lt == "full_attention" else (cs, ss)
                 out = self._timed(
-                    ("layer", lt, sb, pb),
+                    ("layer", lt, sb, pb, *kcap),
                     timings,
                     h,
                     *[w[k] for k in WEIGHT_NAMES],

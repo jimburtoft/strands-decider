@@ -331,6 +331,38 @@ def test_the_tile_split_threshold_follows_the_base_model(tmp_path, monkeypatch, 
     assert (opts.get("nki_joint_min"), opts.get("nki_joint_min_tile_split")) == want
 
 
+@pytest.mark.parametrize(
+    ("base", "lnc", "tp", "env", "want"),
+    [
+        ("google/gemma-4-26B-A4B-it", "1", "8", None, (512, 4096)),
+        ("google/gemma-4-26B-A4B-it", "2", "4", None, ()),  # not measured there
+        ("google/gemma-4-26B-A4B-it", "1", "64", None, ()),
+        ("google/gemma-4-26B-A4B-it", "2", "64", None, ()),  # 1 x 64, the latency layout
+        ("google/gemma-4-31B-it", "1", "8", None, ()),
+        ("google/gemma-4-26B-A4B-it", "1", "8", "0", ()),
+        ("google/gemma-4-26B-A4B-it", "2", "4", "1024,2048", (1024, 2048)),
+    ],
+)
+def test_the_state_key_ladder_follows_the_layout(tmp_path, monkeypatch, base, lnc, tp, env, want):
+    """The state-key ladder is on by default where it was measured (the 26B-A4B at 8 cores,
+    LNC=1); the variable wins, and 0 turns it off."""
+    import json
+
+    from core_support import decision_config_fixture
+
+    config = decision_config_fixture()
+    config["provenance"] = {**config["provenance"], "base_model": base}
+    (tmp_path / "decision_config.json").write_text(json.dumps(config))
+    monkeypatch.setattr(neuron, "NeuronBackend", _Stub)
+    monkeypatch.setenv("STRANDS_NEURON_TP", tp)
+    monkeypatch.setenv("NEURON_LOGICAL_NC_CONFIG", lnc)
+    if env is None:
+        monkeypatch.delenv("STRANDS_NEURON_NKI_STATE_KEYS", raising=False)
+    else:
+        monkeypatch.setenv("STRANDS_NEURON_NKI_STATE_KEYS", env)
+    assert neuron.load_backend(str(tmp_path), compile=False).opts["nki_state_keys"] == want
+
+
 @pytest.mark.parametrize(("heads", "world", "want"), [(4, 4, 4352), (4, 2, 3072), (4, 1, 3072)])
 def test_a_rank_takes_the_tile_split_threshold_only_with_one_head(
     tmp_path, monkeypatch, heads, world, want

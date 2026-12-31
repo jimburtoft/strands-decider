@@ -160,6 +160,18 @@ NKI_JOINT_MIN_TILE_SPLIT: dict[str, int] = {
 # 14.4 at 2,048.
 PACK_MAX_TOKENS: dict[str, int] = {_31B: 2048, _12B: 2048, _26B: 8192}
 
+# The state-key ladder by default (STRANDS_NEURON_NKI_STATE_KEYS), by (LNC, TP) and base model. A
+# packed pass lays out its requests' states first, and NKI joint attention's attention_cte runs
+# over the smallest step that holds them instead of every key of the pass; each step is its own
+# graphs per bucket, one per layer (neuron_model.Rank._state_cap). JevBench 30-question requests
+# have a median state of 43 tokens in passes of 2-8K. The 26B-A4B at 8 cores, LNC=1 (routed 512,
+# fine buckets, Typed-train placement), one copy, same session, requests per second, control /
+# 512,4096 / control: 30 questions at 4 clients 4.82 / 5.29 / 4.82, at 8 4.80 / 5.29 / 4.78,
+# one question at 8 clients 28.45 / 28.73 / 28.08, Typed Decisions at 8 clients 22.86 / 23.92 /
+# 22.45. More steps don't fit a core's device memory with every bucket warmed (512,1024,2048,4096
+# runs out from the 6,400-token bucket at three layers per graph, and by 8,192 at one).
+NKI_STATE_KEYS: dict[tuple[int, int], dict[str, tuple[int, ...]]] = {(1, 8): {_26B: (512, 4096)}}
+
 # neuronx-cc flags a checkpoint's graphs compile with when NEURON_CC_FLAGS is unset (and
 # STRANDS_NEURON_CC_FLAGS doesn't say otherwise), by base model: the new code generator and the
 # collective/compute overlap (CC_FLAGS). The 26B-A4B at 16 copies of 8 NeuronCores (LNC=1, routed
@@ -342,11 +354,13 @@ def pack_many(
     pad_id: int,
     token_buckets: Sequence[int] = TOKEN_BUCKETS,
     row_buckets: Sequence[int] = ROW_BUCKETS,
+    states_first: bool = False,
 ) -> dict[str, Any]:
     """Several requests' joint passes as one bucket: request r's state, then its questions (at
     positions len(state_r) onward, as in their own prompts), then the next request's, then
-    padding. Request r's state tokens have qid STATE - r, the questions are numbered across the
-    requests, and `state_valid` is each token's request, as the qid of its state (padding:
+    padding; with `states_first`, every request's state, then every request's questions (the
+    states are then the pass's first keys: neuron_model.Rank's state_keys). Request r's state
+    tokens have qid STATE - r, the questions are numbered across the requests, and `state_valid` is each token's request, as the qid of its state (padding:
     request 0's). A token sees its own request's state and, for a question's, its own question,
     so each question's row is what it is alone; one request packs exactly as pack_joint."""
     from .neuron_model import STATE
@@ -373,11 +387,18 @@ def pack_many(
     seg = np.full(tb, STATE, dtype=np.int32)
     rows = np.zeros(nb, dtype=np.int32)
     off = g = 0
+    if states_first:
+        for r, (state, _) in enumerate(requests):
+            s = len(state)
+            ids[off : off + s], positions[off : off + s] = state, np.arange(s)
+            qid[off : off + s] = seg[off : off + s] = STATE - r
+            off += s
     for r, (state, questions) in enumerate(requests):
         s, code = len(state), STATE - r
-        ids[off : off + s], positions[off : off + s] = state, np.arange(s)
-        qid[off : off + s] = seg[off : off + s] = code
-        off += s
+        if not states_first:
+            ids[off : off + s], positions[off : off + s] = state, np.arange(s)
+            qid[off : off + s] = seg[off : off + s] = code
+            off += s
         for q in questions:
             ids[off : off + len(q)] = q
             positions[off : off + len(q)] = s + np.arange(len(q))
@@ -594,6 +615,8 @@ class NeuronBackend:
             **(opts or {}),
         }
         self.opts["mmap_threshold"] = mmap_threshold(self.opts["mmap_threshold"])
+        # The state-key ladder (NKI_STATE_KEYS): with one, packed passes lay out the states first.
+        self.state_keys = tuple(self.opts.get("nki_state_keys", ()))
         self.joint_max = int((opts or {}).get("joint_max", 4096))
         self.token_buckets = (
             TOKEN_BUCKETS_FINE if (opts or {}).get("fine_buckets") else TOKEN_BUCKETS
@@ -922,7 +945,11 @@ class NeuronBackend:
         """One pass of several requests (the lock held): each request's hidden rows, float32,
         and the pass's timings."""
         batch = pack_many(
-            reqs, pad_id=self.pad_id, token_buckets=self.token_buckets, row_buckets=self.row_buckets
+            reqs,
+            pad_id=self.pad_id,
+            token_buckets=self.token_buckets,
+            row_buckets=self.row_buckets,
+            states_first=bool(self.state_keys),
         )
         out, t = self._run(batch)
         self.pack_stats["passes"] += 1
@@ -1317,6 +1344,12 @@ class NeuronBackend:
             for nq in (1, *(r for r in self.row_buckets if r < tb // 2)):
                 with self._device(None):
                     self._run_packed([([self.pad_id] * (tb - nq), [[self.pad_id]] * nq)])
+            # ...and each step of the state-key ladder below the bucket's keys (a pass whose
+            # states fit it: its own graphs; neuron_model.Rank._state_cap)
+            for c in self.state_keys:
+                if c < -(-tb // 512) * 512 and c < tb:
+                    with self._device(None):
+                        self._run_packed([([self.pad_id] * c, [[self.pad_id] * (tb - c)])])
             out[f"packed/{tb}"] = time.time() - t
         return out
 
@@ -1419,6 +1452,15 @@ def load_backend(
         opts["nki_state"] = v == "1"
     if v := os.environ.get("STRANDS_NEURON_NKI_JOINT"):
         opts["nki_joint"] = v == "1"
+    # The state-key ladder (STRANDS_NEURON_NKI_STATE_KEYS: "512,4096"; "" or 0 for none), by
+    # default NKI_STATE_KEYS's for this checkpoint at this LNC and TP. The LNC read here is the
+    # variable's (2 when unset, as on trn2).
+    v = os.environ.get("STRANDS_NEURON_NKI_STATE_KEYS")
+    if v is None:
+        lnc = int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))
+        opts["nki_state_keys"] = NKI_STATE_KEYS.get((lnc, tp), {}).get(base_model(path) or "", ())
+    else:
+        opts["nki_state_keys"] = tuple(int(c) for c in v.split(",") if c.strip() and int(c))
     if v := os.environ.get("STRANDS_NEURON_NKI_JOINT_MIN"):
         opts["nki_joint_min"] = int(v)
     else:
