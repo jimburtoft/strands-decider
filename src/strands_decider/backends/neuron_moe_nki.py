@@ -50,12 +50,22 @@ def lnc() -> int:
     return int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))
 
 
+def lean_glue() -> bool:
+    """STRANDS_NEURON_MOE_ROUTED_LEAN (on unless 0): routed_experts passes find_nonzero_indices'
+    outputs to the kernel as they are (_build_kernel's lean_glue) instead of building padded
+    tables."""
+    import os
+
+    return os.environ.get("STRANDS_NEURON_MOE_ROUTED_LEAN", "1") != "0"
+
+
 def _build_kernel(
     ncores: int = 2,
     prefetch: bool = True,
     defer_scatter: bool = True,
     prefetch_weights: bool = True,
     hwdge_weights: bool = True,
+    lean_glue: bool = False,
 ) -> Any:
     """The routed-experts kernel for `ncores` physical cores per logical core. The flags (all on
     by default) switch each pipelining step off on its own, for A/B runs and the simulator:
@@ -63,7 +73,11 @@ def _build_kernel(
     current chunk computes; `defer_scatter` adds a chunk's rows into the partial sums at the
     start of the next chunk instead of at its end; `prefetch_weights` loads the next expert's
     gate/up weights into a second SBUF slot during the current expert; `hwdge_weights` puts the
-    weight loads on the hardware DMA queues, apart from the gathers' and scatter-adds'."""
+    weight loads on the hardware DMA queues, apart from the gathers' and scatter-adds'.
+    `lean_glue` takes find_nonzero_indices' outputs as they are (`routed_experts` builds no tables):
+    idx [EL, T] with -1 in the unused slots, nch [1, EL] the token counts, aff [T*EL, 1] with no
+    padding rows; the kernel clamps the gathers, weighs the -1 slots 0 and adds them to row T + slot,
+    and loads the first experts' weights before it zeroes the partial sums."""
     import nki
     import nki.isa as nisa
     import nki.language as nl
@@ -85,10 +99,12 @@ def _build_kernel(
         EL = idx.shape[0]
         inter = I2 // 2
         H = inter // ncores
-        NCHX = idx.shape[
-            1
-        ]  # chunk slots per expert: T/P, then the padding chunk a prefetch may read
-        NCH = NCHX - 1
+        if lean_glue:  # idx [EL, T]: no padding chunk
+            NCH = idx.shape[1] // P
+            NCHX = NCH
+        else:  # chunk slots per expert: T/P, then the padding chunk a prefetch may read
+            NCHX = idx.shape[1]
+            NCH = NCHX - 1
         T = NCH * P
         TP, D = T + P, x.shape[1]
         KD = D // P
@@ -127,10 +143,21 @@ def _build_kernel(
         m = nl.ndarray((P, H), dtype=bf16, buffer=sbuf)
         mT = nl.ndarray((P, KH, P), dtype=bf16, buffer=sbuf)
         y = nl.ndarray((P, D), dtype=f32, buffer=sbuf)
+        if lean_glue:
+            # vm: 1 for a token slot, 0 for a -1 slot; sp: T + slot + 1 where the slot is -1 (so
+            # tok + sp = T + slot, the slot's padding row of the partial sums), else 0
+            vm = [nl.ndarray((P, 1), dtype=f32, buffer=sbuf) for _ in range(3)]
+            sp = [nl.ndarray((P, 1), dtype=i32, buffer=sbuf) for _ in range(3)]
+            pad1 = nl.ndarray((P, 1), dtype=f32, buffer=sbuf)
+            nisa.iota(dst=pad1, pattern=[[0, 1]], offset=T + 1, channel_multiplier=1)
 
-        nisa.memset(dst=zero, value=0.0)  # zero this core's partial sums
-        for r in range(TP // P):
-            nisa.dma_copy(dst=out[base + r * P : base + (r + 1) * P, 0:D], src=zero)
+        def zero_sums() -> None:
+            nisa.memset(dst=zero, value=0.0)  # zero this core's partial sums
+            for r in range(TP // P):
+                nisa.dma_copy(dst=out[base + r * P : base + (r + 1) * P, 0:D], src=zero)
+
+        if not lean_glue:
+            zero_sums()
 
         def load_gate_up(e: int) -> None:
             # This core's half of the expert: gate columns core*H.., up columns I + core*H..; one
@@ -168,13 +195,32 @@ def _build_kernel(
                         pattern=[[1, P], [1, 1]], offset=r * P, scalar_offset=j, indirect_dim=0
                     ),
                 )
-            nisa.tensor_scalar(dst=tok_x[s], data=tok[s], op0=nl.minimum, operand0=T - 1)
+            if lean_glue:  # -1 slots gather row 0, weigh 0 and add to row T + slot
+                nisa.tensor_scalar(
+                    dst=tok_x[s],
+                    data=tok[s],
+                    op0=nl.minimum,
+                    operand0=T - 1,
+                    op1=nl.maximum,
+                    operand1=0,
+                )
+                nisa.tensor_scalar(dst=vm[s], data=tok[s], op0=nl.greater_equal, operand0=0)
+                nisa.tensor_scalar(
+                    dst=sp[s], data=tok[s], op0=nl.less, operand0=0, op1=nl.multiply, operand1=pad1
+                )
+            else:
+                nisa.tensor_scalar(dst=tok_x[s], data=tok[s], op0=nl.minimum, operand0=T - 1)
             nisa.dma_copy(
                 dst=xs[s],
                 src=x.ap([[D, P], [1, D]], offset=0, vector_offset=tok_x[s], indirect_dim=0),
             )
             nisa.tensor_scalar(
-                dst=addr[s], data=tok[s], op0=nl.multiply, operand0=EL, op1=nl.add, operand1=e
+                dst=addr[s],
+                data=tok_x[s] if lean_glue else tok[s],
+                op0=nl.multiply,
+                operand0=EL,
+                op1=nl.add,
+                operand1=e,
             )
             nisa.dma_copy(
                 dst=af[s],
@@ -193,8 +239,12 @@ def _build_kernel(
                 nxt()  # the fetch of this very chunk, then wait for it
             if pending:
                 scatter()
-            nisa.tensor_copy(dst=tok_c, src=tok[s])
-            nisa.tensor_copy(dst=af_c, src=af[s])
+            if lean_glue:
+                nisa.tensor_tensor(dst=tok_c, data1=tok[s], data2=sp[s], op=nl.add)
+                nisa.tensor_tensor(dst=af_c, data1=af[s], data2=vm[s], op=nl.multiply)
+            else:
+                nisa.tensor_copy(dst=tok_c, src=tok[s])
+                nisa.tensor_copy(dst=af_c, src=af[s])
             for k in range(KD):
                 tp = nl.ndarray((P, P), dtype=bf16, buffer=nl.psum)
                 nisa.nc_matmul(
@@ -256,21 +306,28 @@ def _build_kernel(
         # 1,280-6,144 tokens: -16..-32 %). Past an expert's count a chunk holds padding slots only
         # (weight 0, rows T..), which add nothing; the last prefetch of an expert reads idx's
         # padding chunk.
+        # lean_glue: the first experts' weights load before the zeroing, which they don't wait on.
         load_gate_up(0)
         load_down(0)
+        if lean_glue:
+            if prefetch_weights and EL > 1:
+                load_gate_up(1)
+            zero_sums()
         pending = False
         for e in range(EL):
             if e:
                 load_down(e)  # after expert e - 1's last down projection
                 if not prefetch_weights:
                     load_gate_up(e)
-            if prefetch_weights and e + 1 < EL:
+            if prefetch_weights and e + 1 < EL and not (lean_glue and e == 0):
                 load_gate_up(e + 1)
             cnt_d = nl.ndarray((1, 1), dtype=i32, buffer=sbuf)
             nisa.dma_copy(dst=cnt_d, src=nch[0:1, e : e + 1])
             cnt = nl.ndarray((1, 1), dtype=i32, buffer=sbuf)
             nisa.tensor_copy(dst=cnt, src=cnt_d)
             n_chunks = nisa.scalar_load(cnt)
+            if lean_glue:  # nch holds the token count: ceil(count / P) chunks
+                n_chunks = nisa.scalar_alu(n_chunks + (P - 1), P, op=nl.divide)
 
             def first(e: int = e) -> None:
                 if prefetch and NCH > 1:
@@ -289,6 +346,9 @@ def _build_kernel(
                     # chunk j from set 1; meanwhile chunk j + 1 into set 1 (prefetch), or chunk j
                     # itself first (no prefetch)
                     r = e * NCHX + (1 if prefetch else 0)
+                    if lean_glue and prefetch and e == EL - 1:
+                        # the last expert's last prefetch (never computed) would read past idx
+                        j = nisa.scalar_alu(j, NCH - 2, op=nl.minimum)
                     chunk(1, e, lambda: fetch(1, e, r, j), defer_scatter)
 
                 nl.fori_loop(1, n_chunks, trip)
@@ -324,7 +384,7 @@ def _kernels() -> tuple[Any, Any]:
         from torch_neuronx.nki_hop import wrap_nki
 
         _CACHE["fnz"] = wrap_nki(nki.jit()(find_nonzero_indices))
-        _CACHE["experts"] = wrap_nki(_build_kernel(lnc()))
+        _CACHE["experts"] = wrap_nki(_build_kernel(lnc(), lean_glue=lean_glue()))
     return _CACHE["fnz"], _CACHE["experts"]
 
 
@@ -366,6 +426,15 @@ def routed_experts(x: Any, comb: Any, e_gu: Any, e_down: Any) -> Any:
         n_cols=el,
         chunk_size=chunk,
     )
+    if lean_glue():  # the kernel reads the -1 slots as padding and rounds the counts up itself
+        return experts[(n,)](
+            x.to(torch.bfloat16),
+            idx,
+            counts.reshape(1, el),
+            comb.to(torch.float32).reshape(-1, 1),
+            e_gu,
+            e_down,
+        )[:t]
     pad = (tp + torch.arange(tp, device=dv, dtype=torch.int32) % P)[None, :].expand(el, tp)
     idx = torch.where(idx < 0, pad, idx).reshape(el, tp // P, P)
     # One more chunk of padding per expert: the kernel prefetches a chunk past the expert's last.

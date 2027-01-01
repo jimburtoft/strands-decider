@@ -112,15 +112,39 @@ def _edge_comb(case: str, t: int, g) -> torch.Tensor:
     return comb
 
 
+@pytest.mark.parametrize(("value", "want"), [(None, True), ("1", True), ("0", False)])
+def test_lean_glue_is_on_unless_0(monkeypatch, value, want) -> None:
+    """STRANDS_NEURON_MOE_ROUTED_LEAN: routed_experts hands find_nonzero_indices' outputs to the
+    kernel as they are unless it is 0."""
+    from strands_decider.backends.neuron_moe_nki import lean_glue
+
+    if value is None:
+        monkeypatch.delenv("STRANDS_NEURON_MOE_ROUTED_LEAN", raising=False)
+    else:
+        monkeypatch.setenv("STRANDS_NEURON_MOE_ROUTED_LEAN", value)
+    assert lean_glue() is want
+
+
 @pytest.mark.neuron
 @pytest.mark.parametrize(
     ("t", "case"),
-    [(200, "random"), (512, "random"), (384, "edges"), (256, "one_expert"), (256, "empty")],
+    [
+        (200, "random"),
+        (512, "random"),
+        (384, "edges"),
+        (256, "one_expert"),
+        (256, "empty"),
+        (2048, "random"),
+        (2176, "edges"),
+        (2048, "one_expert"),
+        (2048, "empty"),
+    ],
 )
 def test_kernel_matches_reference_on_a_neuroncore(t: int, case: str) -> None:
     """The NKI kernel (routed_experts) on one NeuronCore against the reference on the host, in
     bf16: T = 200 pads to 256 tokens; T = 384 is an odd number of 128-row tiles; `random` leaves
-    local expert 3 with no tokens; see _edge_comb for the others."""
+    local expert 3 with no tokens; see _edge_comb for the others; at 2,048-2,176 tokens the
+    experts run many chunks each."""
     from neuron_support import NEURON
 
     if not NEURON:

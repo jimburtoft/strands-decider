@@ -6,7 +6,8 @@ Needs only the `nki` package (no torch, no NeuronCore):
 
   NEURON_LOGICAL_NC_CONFIG=2 python tools/neuron/sim_routed.py [case ...]   (or =1: the LNC=1 kernel;
   SIM_PREFETCH=0, SIM_DEFER_SCATTER=0, SIM_PREFETCH_WEIGHTS=0, SIM_HWDGE_WEIGHTS=0: one of
-  _build_kernel's pipelining steps off; SIM_ROUTED_SRC=path: another copy of the module;
+  _build_kernel's pipelining steps off; SIM_LEAN_GLUE=0: the padded tables routed_experts built
+  before lean_glue; SIM_ROUTED_SRC=path: another copy of the module;
   SIM_REAL=0: skip the two cases at the 26B-A4B's D 2816 and I 704)
 """
 
@@ -35,6 +36,9 @@ SRC = Path(
 
 # Whether the module's kernel takes the padding chunk (set SIM_PAD_CHUNK=0 for a copy without it).
 PAD_CHUNK = os.environ.get("SIM_PAD_CHUNK", "1") != "0"
+# The kernel's lean_glue inputs (find_nonzero_indices' outputs as they are), routed_experts'
+# default; SIM_LEAN_GLUE=0: the padded tables instead.
+LEAN = os.environ.get("SIM_LEAN_GLUE", "1") != "0"
 
 
 def load_kernel():
@@ -44,6 +48,8 @@ def load_kernel():
     flags = {
         f: os.environ[f"SIM_{f.upper()}"] != "0" for f in FLAGS if f"SIM_{f.upper()}" in os.environ
     }
+    if LEAN:
+        flags["lean_glue"] = True
     return mod, mod._build_kernel(mod.lnc(), **flags)  # noqa: SLF001
 
 
@@ -79,6 +85,14 @@ def routing(case: str, t: int, el: int, rng: np.random.Generator) -> np.ndarray:
         comb[:, 1] = rng.uniform(0.1, 1.0, t)
     elif case == "empty":  # no routed tokens at all
         pass
+    elif (
+        case == "full_chunks"
+    ):  # expert 0: exactly 128; 1: exactly 256; 2: none; 3 (last): every token
+        comb[rng.choice(t, P, replace=False), 0] = rng.uniform(0.1, 1.0, P)
+        comb[rng.choice(t, 2 * P, replace=False), 1] = rng.uniform(0.1, 1.0, 2 * P)
+        comb[:, el - 1] = rng.uniform(0.1, 1.0, t)
+    elif case == "last_full":  # every expert but the first gets every token (last expert: k*128)
+        comb[:, 1:] = rng.uniform(0.1, 1.0, (t, el - 1))
     else:
         raise ValueError(case)
     return comb
@@ -87,6 +101,14 @@ def routing(case: str, t: int, el: int, rng: np.random.Generator) -> np.ndarray:
 def inputs(comb: np.ndarray, x: np.ndarray) -> tuple[np.ndarray, ...]:
     """What routed_experts' wrapper builds on the device, in numpy."""
     t, el = comb.shape
+    if LEAN:  # find_nonzero_indices' outputs: ids then -1; the counts; comb flat
+        idx = np.full((el, t), -1, dtype=np.int32)
+        counts = np.zeros((1, el), dtype=np.int32)
+        for e in range(el):
+            rows = np.nonzero(comb[:, e])[0]
+            idx[e, : len(rows)] = rows
+            counts[0, e] = len(rows)
+        return x, idx, counts, np.ascontiguousarray(comb.reshape(-1, 1))
     idx = np.empty((el, t), dtype=np.int32)
     counts = np.zeros(el, dtype=np.int32)
     for e in range(el):
@@ -133,16 +155,17 @@ def run(case: str, t: int = 256, d: int = 256, inter: int = 64, el: int = 4) -> 
     err = float(np.abs(got - want).max()) / scale
     ok = err < 2e-2 and np.isfinite(got).all()
     print(
-        f"{case:10s} chunks {nch.ravel().tolist()} |want| {np.abs(want).max():.3f} |got| {np.abs(got).max():.3f} rel err {err:.2e} {'ok' if ok else 'FAIL'} ({time.time() - t0:.1f} s)",
+        f"{case:10s} T {t} D {d} chunks {nch.ravel().tolist()} |want| {np.abs(want).max():.3f} |got| {np.abs(got).max():.3f} rel err {err:.2e} {'ok' if ok else 'FAIL'} ({time.time() - t0:.1f} s)",
         flush=True,
     )
     return ok
 
 
 if __name__ == "__main__":
-    cases = sys.argv[1:] or ["random", "edges", "one_expert", "empty"]
+    cases = sys.argv[1:] or ["random", "edges", "one_expert", "empty", "full_chunks", "last_full"]
     ok = [run(c) for c in cases]
-    ok += [run(c, t=384) for c in ("random", "edges")]  # an odd number of 128-row tiles
+    ok += [run(c, t=384) for c in ("random", "edges", "full_chunks")]  # an odd number of row tiles
+    ok += [run(c, t=128) for c in ("random", "one_expert", "last_full", "empty")]  # T = one chunk
     if os.environ.get("SIM_REAL", "1") != "0":  # the 26B-A4B's D and I (a partial last row tile)
-        ok += [run(c, t=384, d=2816, inter=704, el=4) for c in ("edges", "random")]
+        ok += [run(c, t=384, d=2816, inter=704, el=4) for c in ("edges", "random", "full_chunks")]
     sys.exit(0 if all(ok) else 1)
