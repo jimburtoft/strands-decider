@@ -831,14 +831,27 @@ def test_host_malloc_raises_when_glibc_refuses_the_value(monkeypatch) -> None:
         ("google/gemma-4-26B-A4B-it", {"STRANDS_NEURON_CC_FLAGS": ""}, None),
         ("google/gemma-4-26B-A4B-it", {"STRANDS_NEURON_CC_FLAGS": "-O1"}, "-O1"),
         ("google/gemma-4-26B-A4B-it", {"NEURON_CC_FLAGS": "--auto-cast=none"}, None),
-        ("google/gemma-4-E2B-it", {}, None),
-        ("google/gemma-4-E2B-it", {"STRANDS_NEURON_CC_OVERLAP": "1"}, neuron.CC_FLAGS),
+        ("google/gemma-4-E2B-it", {}, neuron.CC_FLAGS_NEW),
+        ("google/gemma-4-E4B-it", {}, neuron.CC_FLAGS_NEW),
+        ("google/gemma-4-E2B-it", {"STRANDS_NEURON_CC_FLAGS": ""}, None),
+        ("google/gemma-4-12B-it", {}, None),
+        ("google/gemma-4-31B-it", {}, None),
+        ("google/gemma-4-12B-it", {"STRANDS_NEURON_CC_OVERLAP": "1"}, neuron.CC_FLAGS),
+        ("google/gemma-4-E2B-it", {"NEURON_LOGICAL_NC_CONFIG": "1"}, None),  # lost at LNC=1
+        ("google/gemma-4-E2B-it", {"NEURON_LOGICAL_NC_CONFIG": "2"}, neuron.CC_FLAGS_NEW),
+        (
+            "google/gemma-4-E2B-it",
+            {"NEURON_LOGICAL_NC_CONFIG": "1", "STRANDS_NEURON_CC_FLAGS": "-O1"},
+            "-O1",
+        ),
+        ("google/gemma-4-E4B-it", {"NEURON_LOGICAL_NC_CONFIG": "1"}, neuron.CC_FLAGS_NEW),
     ],
 )
 def test_the_compiler_flags_follow_the_base_model(tmp_path, monkeypatch, base, env, want) -> None:
-    """The 26B-A4B compiles with neuron.COMPILER_FLAGS by default; STRANDS_NEURON_CC_FLAGS
-    replaces them ("" for none), NEURON_CC_FLAGS (the compiler's own variable, read by the ranks)
-    leaves them unset, and other checkpoints compile with none unless STRANDS_NEURON_CC_OVERLAP=1."""
+    """The 26B-A4B, E2B and E4B compile with neuron.COMPILER_FLAGS by default (E2B at LNC=1 with
+    none, COMPILER_FLAGS_BY_LNC); STRANDS_NEURON_CC_FLAGS replaces them ("" for none),
+    NEURON_CC_FLAGS (the compiler's own variable, read by the ranks) leaves them unset, and the 12B
+    and the 31B compile with none unless STRANDS_NEURON_CC_OVERLAP=1."""
     import json
 
     from core_support import decision_config_fixture
@@ -848,7 +861,12 @@ def test_the_compiler_flags_follow_the_base_model(tmp_path, monkeypatch, base, e
     (tmp_path / "decision_config.json").write_text(json.dumps(config))
     monkeypatch.setattr(neuron, "NeuronBackend", _Stub)
     monkeypatch.setenv("STRANDS_NEURON_TP", "2")
-    for k in ("NEURON_CC_FLAGS", "STRANDS_NEURON_CC_FLAGS", "STRANDS_NEURON_CC_OVERLAP"):
+    for k in (
+        "NEURON_CC_FLAGS",
+        "STRANDS_NEURON_CC_FLAGS",
+        "STRANDS_NEURON_CC_OVERLAP",
+        "NEURON_LOGICAL_NC_CONFIG",
+    ):
         monkeypatch.delenv(k, raising=False)
     for k, v in env.items():
         monkeypatch.setenv(k, v)

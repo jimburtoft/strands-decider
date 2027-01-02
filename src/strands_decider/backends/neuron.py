@@ -97,6 +97,8 @@ ROUTED_MAX_WORLD = 0
 # each expert whole (1 x 64: the split's extra slots cost more than the balance gains there).
 EXPERT_SPLIT_MIN = 2048
 CC_FLAGS = "--tensorizer-options='--enable-ccop-compute-overlap --cc-pipeline-tiling-factor=2'"
+# ...with the new code generator: COMPILER_FLAGS' value.
+CC_FLAGS_NEW = "--disable-legacy-codegen " + CC_FLAGS
 
 
 # Defaults that are on only for the checkpoints they were measured on, by the base model their
@@ -177,8 +179,24 @@ NKI_STATE_KEYS: dict[tuple[int, int], dict[str, tuple[int, ...]]] = {(1, 8): {_2
 # collective/compute overlap (CC_FLAGS). The 26B-A4B at 16 copies of 8 NeuronCores (LNC=1, routed
 # 512, fine buckets, a trn2.48xlarge): JevBench 1 question 414 against 381 requests per second,
 # 30 questions 60.0 against 54.5, Typed Decisions 308 against 277; one copy of 64 cores (LNC=2):
-# 30 questions 117 ms at the median against 120 (docs/inference.md).
-COMPILER_FLAGS: dict[str, str] = {_26B: "--disable-legacy-codegen " + CC_FLAGS}
+# 30 questions 117 ms at the median against 120 (docs/inference.md). E2B and E4B at 16 copies of 4
+# cores (LNC=2, default buckets): JevBench 30 questions 360.8 against 325.7 and 156.6 against
+# 143.2, one question 1,838 against 1,838 and 1,039 against 996, Typed Decisions 1,641 against
+# 1,600 and 795 against 776. The 12B (two cores) and the 31B (four) lost 2-9 % with them, and
+# with the overlap alone; the new code generator alone was neutral there, so they keep none.
+COMPILER_FLAGS: dict[str, str] = {
+    _26B: CC_FLAGS_NEW,
+    _E2B: CC_FLAGS_NEW,
+    _E4B: CC_FLAGS_NEW,
+}
+
+# Where a checkpoint measured differently at an LNC, its flags there ("" for none), by LNC and base
+# model; they win over COMPILER_FLAGS at that LNC (read from NEURON_LOGICAL_NC_CONFIG, 2 when unset,
+# as for the state-key ladder). E2B at 8 cores, LNC=1, one copy, requests per second, none against
+# COMPILER_FLAGS: JevBench 30 questions at 4 clients 17.7-17.8 against 13.9 (the 95th percentile
+# at one client 161 against 360 ms), one question and Typed Decisions at 8 clients within 3 %. E4B at
+# LNC=1 gained with them (30 questions 8.5 against 9.1), so it keeps them.
+COMPILER_FLAGS_BY_LNC: dict[int, dict[str, str]] = {1: {_E2B: ""}}
 
 
 def read_expert_load(path: str) -> list[list[float]]:
@@ -1550,13 +1568,14 @@ def load_backend(
     if v := os.environ.get("STRANDS_NEURON_CORES"):  # such as 16-31: rank r takes the r-th
         env["NEURON_RT_VISIBLE_CORES"] = v
     # The compiler's flags: NEURON_CC_FLAGS wins; else STRANDS_NEURON_CC_FLAGS ("" for none);
-    # else the checkpoint's own (COMPILER_FLAGS); else, with STRANDS_NEURON_CC_OVERLAP=1, the
-    # collective/compute overlap alone (opt-in elsewhere: on SDK 2.33 it didn't compile the split
-    # pass's graphs, NCC_IBTN175).
+    # else the checkpoint's own at this LNC (COMPILER_FLAGS_BY_LNC, then COMPILER_FLAGS); else,
+    # with STRANDS_NEURON_CC_OVERLAP=1, the collective/compute overlap alone (opt-in elsewhere: on
+    # SDK 2.33 it didn't compile the split pass's graphs, NCC_IBTN175).
     if "NEURON_CC_FLAGS" not in os.environ:
         flags = os.environ.get("STRANDS_NEURON_CC_FLAGS")
         if flags is None:
-            flags = COMPILER_FLAGS.get(base_model(path) or "", "")
+            base, lnc = base_model(path) or "", int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))
+            flags = COMPILER_FLAGS_BY_LNC.get(lnc, {}).get(base, COMPILER_FLAGS.get(base, ""))
             if not flags and os.environ.get("STRANDS_NEURON_CC_OVERLAP") == "1":
                 flags = CC_FLAGS
         if flags:
