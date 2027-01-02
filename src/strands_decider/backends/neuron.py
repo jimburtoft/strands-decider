@@ -172,7 +172,16 @@ PACK_MAX_TOKENS: dict[str, int] = {_31B: 2048, _12B: 2048, _26B: 8192}
 # one question at 8 clients 28.45 / 28.73 / 28.08, Typed Decisions at 8 clients 22.86 / 23.92 /
 # 22.45. More steps don't fit a core's device memory with every bucket warmed (512,1024,2048,4096
 # runs out from the 6,400-token bucket at three layers per graph, and by 8,192 at one).
-NKI_STATE_KEYS: dict[tuple[int, int], dict[str, tuple[int, ...]]] = {(1, 8): {_26B: (512, 4096)}}
+# The 31B at 16 copies of 4 cores (LNC=2, MLP kernel) on a trn2.48xlarge, requests per second at
+# the plateau, control / 512,4096: 30 questions 15.08 / 15.99, one question 117.8 / 117.4, Typed
+# Decisions 82.4 / 82.4; the 12B at 32 copies of 2 cores (fine buckets, MLP kernel): 41.4 / 42.3,
+# 331.9 / 326.6, 217.9 / 218.2. E2B and E4B at 4 cores lost 1-3 % with it (over the compiler
+# flags), so they keep none.
+NKI_STATE_KEYS: dict[tuple[int, int], dict[str, tuple[int, ...]]] = {
+    (1, 8): {_26B: (512, 4096)},
+    (2, 4): {_31B: (512, 4096)},
+    (2, 2): {_12B: (512, 4096)},
+}
 
 # neuronx-cc flags a checkpoint's graphs compile with when NEURON_CC_FLAGS is unset (and
 # STRANDS_NEURON_CC_FLAGS doesn't say otherwise), by base model: the new code generator and the

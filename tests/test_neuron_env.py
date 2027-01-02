@@ -339,13 +339,17 @@ def test_the_tile_split_threshold_follows_the_base_model(tmp_path, monkeypatch, 
         ("google/gemma-4-26B-A4B-it", "1", "64", None, ()),
         ("google/gemma-4-26B-A4B-it", "2", "64", None, ()),  # 1 x 64, the latency layout
         ("google/gemma-4-31B-it", "1", "8", None, ()),
+        ("google/gemma-4-31B-it", "2", "4", None, (512, 4096)),  # 16 x 4
+        ("google/gemma-4-12B-it", "2", "2", None, (512, 4096)),  # 32 x 2
+        ("google/gemma-4-12B-it", "2", "16", None, ()),
+        ("google/gemma-4-E4B-it", "2", "4", None, ()),  # measured, lost
         ("google/gemma-4-26B-A4B-it", "1", "8", "0", ()),
         ("google/gemma-4-26B-A4B-it", "2", "4", "1024,2048", (1024, 2048)),
     ],
 )
 def test_the_state_key_ladder_follows_the_layout(tmp_path, monkeypatch, base, lnc, tp, env, want):
-    """The state-key ladder is on by default where it was measured (the 26B-A4B at 8 cores,
-    LNC=1); the variable wins, and 0 turns it off."""
+    """The state-key ladder is on by default where it measured faster (the 26B-A4B at 8 cores,
+    LNC=1; the 31B at 4 cores and the 12B at 2, LNC=2); the variable wins, and 0 turns it off."""
     import json
 
     from core_support import decision_config_fixture
